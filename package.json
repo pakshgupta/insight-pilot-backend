@@ -1,0 +1,32 @@
+{
+  "name": "insight-pilot-backend",
+  "version": "1.0.0",
+  "description": "",
+  "homepage": "https://github.com/pakshgupta/insight-pilot-backend#readme",
+  "bugs": {
+    "url": "https://github.com/pakshgupta/insight-pilot-backend/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pakshgupta/insight-pilot-backend.git"
+  },
+  "license": "ISC",
+  "author": "",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js"
+  },
+  "dependencies": {
+    "cloudinary": "^2.8.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^17.2.3",
+    "express": "^5.2.1",
+    "multer": "^2.0.2",
+    "nodemon": "^3.1.11",
+    "papaparse": "^5.5.3",
+    "pg": "^8.16.3"
+  }
+}
