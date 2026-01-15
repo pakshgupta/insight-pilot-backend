@@ -1,0 +1,99 @@
+import bcrypt from "bcrypt";
+import { cookieOptions } from "../config/cookieConfig.js";
+import { RefreshToken } from "../models/refreshToken.js";
+import { User } from "../models/user.js";
+import { AuthService } from "../services/authService.js";
+import { ApiError } from "../utils/ApiError.js";
+import { ApiResponse } from "../utils/ApiResponse.js";
+import { asyncHandler } from "../utils/asyncHandler.js";
+
+export const register = asyncHandler(async (req, res) => {
+  const { username, email, password } = req.body;
+  if (!username || !email || !password) {
+    throw new ApiError(400, "All fields are required");
+  }
+  const existingUser = await User.findOne({ email });
+  if (existingUser) {
+    throw new ApiError(409, "User already exist! please login");
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  const user = await User.create({ username, email, passwordHash });
+  if (!user) {
+    throw new ApiError(500, "Internal server error");
+  }
+
+  const { accessToken, refreshToken } = await AuthService.createTokens(user, {
+    ip: req.ip,
+    ua: req.headers["user-agent"],
+  });
+  user.save();
+  return res
+    .status(201)
+    .cookie("accessToken", accessToken, cookieOptions)
+    .cookie("refreshToken", refreshToken, cookieOptions)
+    .json(
+      new ApiResponse(
+        201,
+        { id: user._id, username: user.username, email: user.email },
+        "User created successfully"
+      )
+    );
+});
+
+export const login = asyncHandler(async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) {
+    throw new ApiError(400, "Email and password are required");
+  }
+  const user = await User.findOne({ email });
+  if (!user) {
+    throw new ApiError(401, "Invalid credentials");
+  }
+  const isPasswordValid = await user.comparePassword(password);
+  if (!isPasswordValid) {
+    throw new ApiError(401, "Invalid credentials");
+  }
+  const tokens = await AuthService.createTokens(user, {
+    ip: req.ip,
+    ua: req.get("User-Agent"),
+  });
+  res
+    .cookie("accessToken", tokens.accessToken, cookieOptions)
+    .status(200)
+    .json(new ApiResponse(200, "Login successful"));
+  res.status(200).json({ message: "Login successful" });
+});
+
+export const logout = asyncHandler(async (req, res) => {
+  const { user_id } = req.user;
+  if (!user_id) {
+    throw new ApiError(401, "Unauthorized");
+  }
+  res
+    .clearCookie("accessToken", cookieOptions)
+    .clearCookie("refreshToken", cookieOptions)
+    .status(200)
+    .json(new ApiResponse(200, "Logout successful"));
+});
+
+export const refreshToken = asyncHandler(async (req, res) => {
+  const { refreshToken } = req.cookies.refreshToken;
+  if (!refreshToken) {
+    throw new ApiError(401, "Unauthorized: No refresh token provided");
+  }
+  const tokenHash = hashToken(refreshToken);
+
+  const stored = await RefreshToken.findOne({ tokenHash });
+  if (!stored || stored.revokedAt) return res.sendStatus(403);
+
+  await stored.deleteOne(); // 🔥 rotate token
+  const tokens = await AuthService.createTokens(
+    { _id: stored.userId },
+    { ip: req.ip, ua: req.headers["user-agent"] }
+  );
+
+  res
+    .cookie("accessToken", tokens.accessToken, cookieOptions)
+    .cookie("refreshToken", tokens.refreshToken, cookieOptions)
+    .json({ success: true });
+});

@@ -15,7 +15,9 @@ app.use(express.urlencoded({ extended: true, limit: "16kb" }));
 app.use(express.static("public"));
 app.use(cookieParser());
 
+import authRoute from "./routes/auth.js";
 import fileRoute from "./routes/fileRoute.js";
 
 app.use("/api/v1/files", fileRoute);
+app.use("/api/v1/user", authRoute);
 export { app };
