@@ -15,8 +15,8 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node src/index.js",
-    "dev": "nodemon src/index.js"
+    "start": "node --import dotenv/config src/index.js",
+    "dev": "nodemon --import dotenv/config src/index.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

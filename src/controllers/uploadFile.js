@@ -8,6 +8,7 @@ import Papa from "papaparse";
 
 import fs from "fs/promises";
 import { pool } from "../config/dbConfig.js";
+import { Dataset } from "../models/dataset.js";
 import SchemaAnalyzer from "../services/SchemaAnalyser.js";
 
 class DatasetController {
@@ -24,7 +25,7 @@ class DatasetController {
       }
 
       // const userId = req.user.id; // From auth middleware
-      const userId = "550e8400-e29b-41d4-a716-446655440000"; // Temporary hardcoded user ID
+      const userId = "550e8400-e29b-41d4-a716-446655440000";
       const file = req.file;
 
       // Step 1: Parse CSV
@@ -42,7 +43,7 @@ class DatasetController {
       const tableName = this.generateTableName(file.originalname);
       const schemaMetadata = analyzer.analyzeSchema(
         parseResult.data,
-        tableName
+        tableName,
       );
 
       // Step 3: Store in Database (within transaction)
@@ -53,7 +54,7 @@ class DatasetController {
         client,
         userId,
         file,
-        schemaMetadata
+        schemaMetadata,
       );
 
       // Step 4: Create Dynamic Table and Insert Data
@@ -71,6 +72,39 @@ class DatasetController {
 
       // Cleanup uploaded file
       await fs.unlink(file.path).catch(() => {});
+      try {
+        const inferredTypes = {};
+        for (const [colName, meta] of Object.entries(schemaMetadata.columns)) {
+          inferredTypes[colName] = meta.type.toLowerCase();
+        }
+
+        const nullCounts = {};
+
+        for (const [colName, meta] of Object.entries(schemaMetadata.columns)) {
+          nullCounts[colName] = meta.nullCount ?? 0;
+        }
+
+        await Dataset.create({
+          userId,
+          name: schemaMetadata.tableName,
+          datasetId,
+          tableSchema: {
+            columns: Object.keys(schemaMetadata.columns),
+            columnCount: Object.keys(schemaMetadata.columns).length,
+            inferredTypes,
+          },
+          stats: {
+            rowCount: schemaMetadata.rowCount,
+            nullCounts,
+          },
+          datasetType: schemaMetadata.businessContext.datasetType,
+          primaryMetric: schemaMetadata.businessContext.primaryMetric,
+          timeColumn: schemaMetadata.businessContext.timeColumn,
+          status: "ready",
+        });
+      } catch (error) {
+        console.error("something went wrong", error);
+      }
 
       // Return response
       res.status(201).json({
@@ -146,7 +180,7 @@ class DatasetController {
         file.originalname,
         file.size,
         "processing",
-      ]
+      ],
     );
 
     const datasetId = datasetResult.rows[0].id;
@@ -180,7 +214,7 @@ class DatasetController {
           JSON.stringify(statistics),
           JSON.stringify(columnMeta.aggregations?.recommended || []),
           JSON.stringify(columnMeta.sampleValues || []),
-        ]
+        ],
       );
     }
 
@@ -373,7 +407,7 @@ class DatasetController {
             JSON.stringify(insight.resultData),
             insight.chartType,
             insight.priority,
-          ]
+          ],
         );
       }
 
@@ -383,14 +417,14 @@ class DatasetController {
       ]);
 
       console.log(
-        `Generated ${insights.length} default insights for dataset ${datasetId}`
+        `Generated ${insights.length} default insights for dataset ${datasetId}`,
       );
     } catch (error) {
       console.error("Insight generation error:", error);
 
       await client.query(
         `UPDATE datasets SET status = 'failed', error_message = $1 WHERE id = $2`,
-        [error.message, datasetId]
+        [error.message, datasetId],
       );
     } finally {
       client.release();
@@ -420,7 +454,7 @@ class DatasetController {
 
       const result = await pool.query(
         "SELECT * FROM dataset_metadata_view WHERE id = $1",
-        [id]
+        [id],
       );
 
       if (result.rows.length === 0) {
@@ -449,7 +483,7 @@ class DatasetController {
         `SELECT * FROM insights 
          WHERE dataset_id = $1 AND is_visible = true
          ORDER BY priority DESC, created_at DESC`,
-        [id]
+        [id],
       );
 
       res.json({
@@ -459,6 +493,72 @@ class DatasetController {
     } catch (error) {
       console.error("Get insights error:", error);
       res.status(500).json({ error: "Failed to retrieve insights" });
+    }
+  }
+
+  /**
+   * Get default insights for a dataset
+   * GET /api/files/
+   */
+  async getCsvFiles(req, res) {
+    const result = await Dataset.find();
+    if (!result) {
+      throw new ApiError(500, "Something went wrong");
+    }
+    return res
+      .status(201)
+      .json(new ApiResponse(201, result, "All files fetched successfully"));
+  }
+
+  async csvPreview(req, res) {
+    const datasetId = req.params.id;
+
+    if (!datasetId) {
+      throw new ApiError(400, "datasetId is required");
+    }
+
+    const client = await pool.connect();
+
+    if (!client) {
+      throw new ApiError(500, "Connection error");
+    }
+
+    try {
+      const metaResult = await client.query(
+        `SELECT table_name FROM datasets WHERE id = $1`,
+        [datasetId],
+      );
+
+      if (metaResult.rowCount === 0) {
+        throw new ApiError(404, "Dataset not found");
+      }
+
+      const tableName = metaResult.rows[0].table_name;
+
+      const dataResult = await client.query(
+        `SELECT * FROM ${tableName} LIMIT 20`,
+      );
+
+      const rows = dataResult.rows;
+
+      if (!rows || rows.length === 0) {
+        return res
+          .status(200)
+          .json(
+            new ApiResponse(200, { columns: [], rows: [] }, "No data found"),
+          );
+      }
+
+      const data = {
+        columns: Object.keys(rows[0]),
+        rows,
+      };
+
+      return res
+        .status(200)
+        .json(new ApiResponse(200, data, "Data fetched successfully"));
+    } finally {
+      client.release();
     }
   }
 }
@@ -476,13 +576,19 @@ export const uploadFile = asyncHandler(async (req, res) => {
     throw new ApiError(500, "Failed to upload file to Cloudinary");
   }
   // will store in user files
+  console.log({
+    public_id: result.public_id,
+    resource_type: result.resource_type,
+    folder: result.folder,
+    secure_url: result.secure_url,
+  });
   return res
     .status(200)
     .json(
       new ApiResponse(
         200,
         { url: result.secure_url },
-        "File uploaded successfully"
-      )
+        "File uploaded successfully",
+      ),
     );
 });

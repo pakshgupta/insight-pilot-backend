@@ -8,7 +8,10 @@ const uploadOnCloudinary = async (filePath, folder) => {
       return null;
     }
     const result = await cloudinary.uploader.upload(filePath, {
-      resource_type: "auto",
+      resource_type: "raw",
+      folder: process.env.FOLDER,
+      use_filename: true,
+      unique_filename: false,
     });
     // Delete the local file after upload
     fs.unlinkSync(filePath);

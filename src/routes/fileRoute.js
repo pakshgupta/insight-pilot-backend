@@ -1,5 +1,5 @@
 import { Router } from "express";
-import datasetController from "../controllers/uploadFile.js";
+import datasetController, { uploadFile } from "../controllers/uploadFile.js";
 import { upload } from "../middlewares/multer.js";
 const router = Router();
 // Configure multer to save files to 'uploads/' directory
@@ -7,6 +7,12 @@ const router = Router();
 router.post(
   "/upload",
   upload.single("file"),
-  datasetController.uploadCSV.bind(datasetController)
+  datasetController.uploadCSV.bind(datasetController),
+);
+router.post("/upload-on-cloudinary", upload.single("file"), uploadFile);
+router.get("/", datasetController.getCsvFiles.bind(datasetController));
+router.get(
+  "/datasets/:id/preview",
+  datasetController.csvPreview.bind(datasetController),
 );
 export default router;
