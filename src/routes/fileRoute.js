@@ -15,4 +15,8 @@ router.get(
   "/datasets/:id/preview",
   datasetController.csvPreview.bind(datasetController),
 );
+router.get(
+  "/datasets/:id/insights",
+  datasetController.getInsights.bind(datasetController),
+);
 export default router;

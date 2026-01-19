@@ -9,6 +9,7 @@ import Papa from "papaparse";
 import fs from "fs/promises";
 import { pool } from "../config/dbConfig.js";
 import { Dataset } from "../models/dataset.js";
+import InsightsAnalyser from "../services/InsightsAnalyser.js";
 import SchemaAnalyzer from "../services/SchemaAnalyser.js";
 
 class DatasetController {
@@ -84,24 +85,24 @@ class DatasetController {
           nullCounts[colName] = meta.nullCount ?? 0;
         }
 
-        await Dataset.create({
-          userId,
-          name: schemaMetadata.tableName,
-          datasetId,
-          tableSchema: {
-            columns: Object.keys(schemaMetadata.columns),
-            columnCount: Object.keys(schemaMetadata.columns).length,
-            inferredTypes,
-          },
-          stats: {
-            rowCount: schemaMetadata.rowCount,
-            nullCounts,
-          },
-          datasetType: schemaMetadata.businessContext.datasetType,
-          primaryMetric: schemaMetadata.businessContext.primaryMetric,
-          timeColumn: schemaMetadata.businessContext.timeColumn,
-          status: "ready",
-        });
+        // await Dataset.create({
+        //   userId,
+        //   name: schemaMetadata.tableName,
+        //   datasetId,
+        //   tableSchema: {
+        //     columns: Object.keys(schemaMetadata.columns),
+        //     columnCount: Object.keys(schemaMetadata.columns).length,
+        //     inferredTypes,
+        //   },
+        //   stats: {
+        //     rowCount: schemaMetadata.rowCount,
+        //     nullCounts,
+        //   },
+        //   datasetType: schemaMetadata.businessContext.datasetType,
+        //   primaryMetric: schemaMetadata.businessContext.primaryMetric,
+        //   timeColumn: schemaMetadata.businessContext.timeColumn,
+        //   status: "ready",
+        // });
       } catch (error) {
         console.error("something went wrong", error);
       }
@@ -337,78 +338,283 @@ class DatasetController {
     const client = await pool.connect();
 
     try {
-      const { tableName, businessContext, queryTemplates } = schemaMetadata;
+      const { tableName, businessContext, columns, rowCount } = schemaMetadata;
       const insights = [];
 
-      // Example: Generate a time trend insight
-      if (businessContext.timeColumn && businessContext.primaryMetric) {
-        const trendQuery = `
-          SELECT DATE_TRUNC('day', ${businessContext.timeColumn}) as date,
-                 SUM(${businessContext.primaryMetric}) as total
-          FROM ${tableName}
-          GROUP BY date
-          ORDER BY date
-        `;
+      const {
+        timeColumn,
+        primaryMetric,
+        dimensions = [],
+        supportedAnalyses = [],
+      } = businessContext;
 
-        const result = await client.query(trendQuery);
+      // Get column metadata for SQL names - these are ORIGINAL column names
+      const timeColMeta = timeColumn ? columns[timeColumn] : null;
+      const metricColMeta = primaryMetric ? columns[primaryMetric] : null;
 
-        insights.push({
+      const analyzer = new InsightsAnalyser();
+      console.log("🔍 Generating insights for:", {
+        tableName,
+        timeColumn,
+        primaryMetric,
+        dimensions,
+        timeColSQL: timeColMeta?.sqlName,
+        metricColSQL: metricColMeta?.sqlName,
+        dimensionsSQl: dimensions.map((d) => columns[d]?.sqlName),
+      });
+
+      // 1. OVERVIEW CARD - Always show dataset summary
+      insights.push(
+        await analyzer.generateOverviewCard(
+          client,
           datasetId,
-          insightType: "trend",
-          title: `${businessContext.primaryMetric} trend over time`,
-          description: "Daily trend analysis of the primary metric",
-          sqlQuery: trendQuery,
-          resultData: result.rows,
-          chartType: "line",
-          priority: 10,
-        });
-      }
+          tableName,
+          rowCount,
+          columns,
+          businessContext,
+        ),
+      );
 
-      // Example: Top N insight
-      if (
-        businessContext.dimensions.length > 0 &&
-        businessContext.primaryMetric
-      ) {
-        const dimension = businessContext.dimensions[0];
-        const topNQuery = `
-          SELECT ${dimension}, SUM(${businessContext.primaryMetric}) as total
-          FROM ${tableName}
-          GROUP BY ${dimension}
-          ORDER BY total DESC
-          LIMIT 10
-        `;
-
-        const result = await client.query(topNQuery);
-
-        insights.push({
-          datasetId,
-          insightType: "top_n",
-          title: `Top 10 ${dimension} by ${businessContext.primaryMetric}`,
-          description: "Highest performing categories",
-          sqlQuery: topNQuery,
-          resultData: result.rows,
-          chartType: "bar",
-          priority: 8,
-        });
-      }
-
-      // Store insights
-      for (const insight of insights) {
-        await client.query(
-          `INSERT INTO insights 
-           (dataset_id, insight_type, title, description, sql_query, result_data, chart_type, priority)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [
-            insight.datasetId,
-            insight.insightType,
-            insight.title,
-            insight.description,
-            insight.sqlQuery,
-            JSON.stringify(insight.resultData),
-            insight.chartType,
-            insight.priority,
-          ],
+      // 2. PRIMARY METRIC KPI - If numeric column exists
+      if (metricColMeta) {
+        const insight = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateMetricKPI(
+              client,
+              datasetId,
+              tableName,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Metric KPI",
         );
+        if (insight) insights.push(insight);
+      }
+
+      // 3. TIME SERIES ANALYSIS - If date + metric exists
+      if (timeColMeta && metricColMeta) {
+        // Daily/Weekly/Monthly trend
+        const trend = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateTimeTrend(
+              client,
+              datasetId,
+              tableName,
+              timeColMeta,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Time Trend",
+        );
+        if (trend) insights.push(trend);
+
+        // Moving average (smoothed trend)
+        const movingAvg = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateMovingAverage(
+              client,
+              datasetId,
+              tableName,
+              timeColMeta,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Moving Average",
+        );
+        if (movingAvg) insights.push(movingAvg);
+
+        // Growth rate analysis
+        const growth = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateGrowthRate(
+              client,
+              datasetId,
+              tableName,
+              timeColMeta,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Growth Rate",
+        );
+        if (growth) insights.push(growth);
+      }
+
+      // 4. DISTRIBUTION ANALYSIS
+      if (metricColMeta) {
+        // Histogram - value distribution
+        const dist = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateDistribution(
+              client,
+              datasetId,
+              tableName,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Distribution",
+        );
+        if (dist) insights.push(dist);
+      }
+
+      // 5. CATEGORICAL BREAKDOWNS
+      if (dimensions.length > 0 && metricColMeta) {
+        // Top N (Bar chart)
+        const dim0Meta = columns[dimensions[0]];
+        if (dim0Meta) {
+          const topN = await analyzer.safeGenerateInsight(
+            () =>
+              analyzer.generateTopN(
+                client,
+                datasetId,
+                tableName,
+                dimensions[0],
+                dim0Meta,
+                metricColMeta,
+                primaryMetric,
+              ),
+            "Top N",
+          );
+          if (topN) insights.push(topN);
+
+          // Pie chart for composition (if low cardinality)
+          if (dim0Meta.uniqueCount <= 10) {
+            const composition = await analyzer.safeGenerateInsight(
+              () =>
+                analyzer.generateComposition(
+                  client,
+                  datasetId,
+                  tableName,
+                  dimensions[0],
+                  dim0Meta,
+                  metricColMeta,
+                  primaryMetric,
+                ),
+              "Composition",
+            );
+            if (composition) insights.push(composition);
+          }
+        }
+
+        // Multi-dimensional: Top N by 2 dimensions (stacked bar)
+        if (dimensions.length > 1) {
+          const dim1Meta = columns[dimensions[1]];
+          if (dim0Meta && dim1Meta) {
+            const multiDim = await analyzer.safeGenerateInsight(
+              () =>
+                analyzer.generateMultiDimensional(
+                  client,
+                  datasetId,
+                  tableName,
+                  dimensions[0],
+                  dim0Meta,
+                  dimensions[1],
+                  dim1Meta,
+                  metricColMeta,
+                  primaryMetric,
+                ),
+              "Multi-dimensional",
+            );
+            if (multiDim) insights.push(multiDim);
+          }
+        }
+      }
+
+      // 6. TIME-BASED CATEGORICAL ANALYSIS
+      if (timeColMeta && dimensions.length > 0 && metricColMeta) {
+        const dim0Meta = columns[dimensions[0]];
+        if (dim0Meta) {
+          const catTrend = await analyzer.safeGenerateInsight(
+            () =>
+              analyzer.generateCategoryTrend(
+                client,
+                datasetId,
+                tableName,
+                timeColMeta,
+                dimensions[0],
+                dim0Meta,
+                metricColMeta,
+                primaryMetric,
+              ),
+            "Category Trend",
+          );
+          if (catTrend) insights.push(catTrend);
+        }
+      }
+
+      // 7. CORRELATION / SCATTER (if multiple numeric columns)
+      const numericCols = Object.entries(columns)
+        .filter(([, meta]) => meta.type === "NUMBER")
+        .map(([name]) => name);
+
+      if (numericCols.length >= 2) {
+        const correlation = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateCorrelation(
+              client,
+              datasetId,
+              tableName,
+              numericCols[0],
+              columns[numericCols[0]],
+              numericCols[1],
+              columns[numericCols[1]],
+            ),
+          "Correlation",
+        );
+        if (correlation) insights.push(correlation);
+      }
+
+      // 8. DATA QUALITY INSIGHTS
+      const quality = await analyzer.safeGenerateInsight(
+        () =>
+          analyzer.generateDataQuality(client, datasetId, tableName, columns),
+        "Data Quality",
+      );
+      if (quality) insights.push(quality);
+
+      // 9. STATISTICAL SUMMARY (if numeric columns exist)
+      if (numericCols.length > 0) {
+        const stats = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateStatsSummary(
+              client,
+              datasetId,
+              tableName,
+              numericCols,
+              columns,
+            ),
+          "Statistical Summary",
+        );
+        if (stats) insights.push(stats);
+      }
+
+      // Store all insights in database
+      for (const insight of insights) {
+        if (!insight) continue; // Skip null insights
+
+        try {
+          await client.query(
+            `INSERT INTO insights 
+             (dataset_id, insight_type, title, description, sql_query, result_data, chart_type, priority, metadata)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [
+              insight.datasetId,
+              insight.insightType,
+              insight.title,
+              insight.description,
+              insight.sqlQuery,
+              JSON.stringify(insight.resultData),
+              insight.chartType,
+              insight.priority,
+              JSON.stringify(insight.metadata || {}),
+            ],
+          );
+        } catch (err) {
+          console.error(
+            `❌ Failed to store insight: ${insight.title}`,
+            err.message,
+          );
+          // Continue with other insights even if one fails
+        }
       }
 
       // Mark dataset as ready
@@ -417,15 +623,17 @@ class DatasetController {
       ]);
 
       console.log(
-        `Generated ${insights.length} default insights for dataset ${datasetId}`,
+        `✅ Generated ${insights.length} insights for dataset ${datasetId}`,
       );
+      return insights;
     } catch (error) {
-      console.error("Insight generation error:", error);
+      console.error("❌ Insight generation error:", error);
 
       await client.query(
         `UPDATE datasets SET status = 'failed', error_message = $1 WHERE id = $2`,
         [error.message, datasetId],
       );
+      throw error;
     } finally {
       client.release();
     }
@@ -477,13 +685,32 @@ class DatasetController {
    */
   async getInsights(req, res) {
     try {
-      const { id } = req.params;
+      const { id: datasetId } = req.params;
+
+      if (!datasetId) {
+        return res.status(400).json({
+          success: false,
+          error: "datasetId is required",
+        });
+      }
+
+      const datasetCheck = await pool.query(
+        `SELECT id FROM datasets WHERE id = $1`,
+        [datasetId],
+      );
+
+      if (datasetCheck.rowCount === 0) {
+        return res.status(404).json({
+          success: false,
+          error: "Dataset not found",
+        });
+      }
 
       const result = await pool.query(
         `SELECT * FROM insights 
          WHERE dataset_id = $1 AND is_visible = true
          ORDER BY priority DESC, created_at DESC`,
-        [id],
+        [datasetId],
       );
 
       res.json({
