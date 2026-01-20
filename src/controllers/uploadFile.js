@@ -85,24 +85,24 @@ class DatasetController {
           nullCounts[colName] = meta.nullCount ?? 0;
         }
 
-        // await Dataset.create({
-        //   userId,
-        //   name: schemaMetadata.tableName,
-        //   datasetId,
-        //   tableSchema: {
-        //     columns: Object.keys(schemaMetadata.columns),
-        //     columnCount: Object.keys(schemaMetadata.columns).length,
-        //     inferredTypes,
-        //   },
-        //   stats: {
-        //     rowCount: schemaMetadata.rowCount,
-        //     nullCounts,
-        //   },
-        //   datasetType: schemaMetadata.businessContext.datasetType,
-        //   primaryMetric: schemaMetadata.businessContext.primaryMetric,
-        //   timeColumn: schemaMetadata.businessContext.timeColumn,
-        //   status: "ready",
-        // });
+        await Dataset.create({
+          userId,
+          name: schemaMetadata.tableName,
+          datasetId,
+          tableSchema: {
+            columns: Object.keys(schemaMetadata.columns),
+            columnCount: Object.keys(schemaMetadata.columns).length,
+            inferredTypes,
+          },
+          stats: {
+            rowCount: schemaMetadata.rowCount,
+            nullCounts,
+          },
+          datasetType: schemaMetadata.businessContext.datasetType,
+          primaryMetric: schemaMetadata.businessContext.primaryMetric,
+          timeColumn: schemaMetadata.businessContext.timeColumn,
+          status: "ready",
+        });
       } catch (error) {
         console.error("something went wrong", error);
       }
