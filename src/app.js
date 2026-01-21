@@ -17,7 +17,9 @@ app.use(cookieParser());
 
 import authRoute from "./routes/auth.js";
 import fileRoute from "./routes/fileRoute.js";
+import queryRoute from "./routes/query.js";
 
 app.use("/api/v1/files", fileRoute);
 app.use("/api/v1/user", authRoute);
+app.use("/api/v1/queries", queryRoute);
 export { app };

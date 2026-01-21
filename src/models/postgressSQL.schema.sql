@@ -7,6 +7,13 @@
 -- 1. DATASETS TABLE
 -- Stores information about uploaded CSVs/connected databases
 -- ───────────────────────────────────────────────────────────────────────────
+CREATE TABLE users (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  email VARCHAR(255) UNIQUE NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+
 CREATE TABLE datasets (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id UUID NOT NULL,  -- Link to your user management system
