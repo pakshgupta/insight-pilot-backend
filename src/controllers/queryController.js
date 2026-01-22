@@ -1,10 +1,16 @@
 import { pool } from "../config/dbConfig.js";
+import DatasetService from "../services/DatasetService.js";
+import QueryCache from "../services/QueryCache.js";
 import QueryProcessingGraph from "../services/QueryProcessingGraph.js";
+import SimpleQueryMatcher from "../services/SimpleQueryMatcher.js";
 import { ApiError } from "../utils/ApiError.js";
 
 class QueryController {
   constructor() {
     this.queryGraph = new QueryProcessingGraph();
+    this.cache = new QueryCache(60); // 60 minutes TTL
+    this.simpleMatcher = new SimpleQueryMatcher();
+    this.dataset = new DatasetService();
   }
 
   /**
@@ -21,11 +27,9 @@ class QueryController {
       const { query, datasetId } = req.body;
       // const userId = req.user.id; // From auth middleware
       const userId = "ef3f0898-ba03-4dbe-aa37-feff6599c352";
-
       if (!userId) {
         throw new ApiError(404, "User not found");
       }
-
       // Validate input
       if (!query || !datasetId) {
         return res.status(400).json({
@@ -37,11 +41,42 @@ class QueryController {
       // Process query through LangGraph
       console.log(`Processing query: "${query}" for dataset ${datasetId}`);
 
+      const metadata = await this.dataset.getDatasetMetadataById(datasetId);
+
+      // 2️⃣ Check cache
+      const queryHash = this.cache.hashQuery(query);
+      const cached = await this.cache.get(queryHash, datasetId);
+      if (cached) {
+        return res.json({
+          success: true,
+          cached: true,
+          data: cached.result_data,
+          chart: cached.chart_config,
+        });
+      }
+
+      // 3️⃣ Try simple pattern match (no LLM)
+      const simpleResult = await this.simpleMatcher.match(query, metadata);
+      if (simpleResult) {
+        await this.cache.set(
+          queryHash,
+          datasetId,
+          simpleResult.data,
+          simpleResult.chart,
+        );
+        return res.json(simpleResult);
+      }
+
       const result = await this.queryGraph.processQuery(
         query,
         datasetId,
         userId,
       );
+
+      // Cache the result
+      if (result.success) {
+        await this.cache.set(queryHash, datasetId, result.data, result.chart);
+      }
 
       // Return response
       res.json(result);
