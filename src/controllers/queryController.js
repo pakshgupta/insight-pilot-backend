@@ -57,7 +57,7 @@ class QueryController {
           summary: cached.summary,
           executionTime: cached.execution_time,
           rowCount: cached.row_count,
-          executionFlow: cached.executionFlow,
+          executionFlow: cached.executionflow,
         });
       }
 

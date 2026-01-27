@@ -623,7 +623,10 @@ No markdown.`;
       data: executionResult.rows,
       chart: {
         type: queryPlan.chartType,
-        config: {},
+        config: this.generateChartConfig(
+          queryPlan.chartType,
+          executionResult.rows,
+        ),
       },
       summary: explanation,
       executionTime: executionResult.executionTime,
@@ -697,6 +700,21 @@ No markdown.`;
     } catch (error) {
       console.error("Failed to log query:", error);
     }
+  }
+
+  generateChartConfig(chartType, data) {
+    // Generate basic HighCharts config
+    // You'll expand this based on chart type
+
+    return {
+      // Placeholder - implement based on your frontend needs
+      series: [
+        {
+          name: "Data",
+          data: data,
+        },
+      ],
+    };
   }
 }
 
