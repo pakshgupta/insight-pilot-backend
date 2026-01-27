@@ -52,6 +52,12 @@ class QueryController {
           cached: true,
           data: cached.result_data,
           chart: cached.chart_config,
+          query: cached.query,
+          sql: cached.sql_query,
+          summary: cached.summary,
+          executionTime: cached.execution_time,
+          rowCount: cached.row_count,
+          executionFlow: cached.executionFlow,
         });
       }
 
@@ -63,6 +69,10 @@ class QueryController {
           datasetId,
           simpleResult.data,
           simpleResult.chart,
+          simpleResult.query,
+          // simpleResult.summery,
+          // simpleResult.executionTime,
+          // simpleResult.rowCount,
         );
         return res.json(simpleResult);
       }
@@ -72,10 +82,22 @@ class QueryController {
         datasetId,
         userId,
       );
+      console.log("Query processing result:", result);
 
       // Cache the result
       if (result.success) {
-        await this.cache.set(queryHash, datasetId, result.data, result.chart);
+        await this.cache.set(
+          queryHash,
+          datasetId,
+          result.data,
+          result.chart,
+          result.query,
+          result.sql,
+          result.summary,
+          result.executionTime,
+          result.rowCount,
+          result.executionFlow,
+        );
       }
 
       // Return response

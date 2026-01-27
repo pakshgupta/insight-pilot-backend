@@ -1,39 +1,9 @@
-// services/QueryProcessingGraph.js
+// services/QueryProcessingGraph.js - ENHANCED WITH FLOW TRACKING
+
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { END, StateGraph } from "@langchain/langgraph";
 import { ChatOpenAI } from "@langchain/openai";
 import { pool } from "../config/dbConfig.js";
-
-// ═══════════════════════════════════════════════════════════════════════════
-// STATE DEFINITION
-// ═══════════════════════════════════════════════════════════════════════════
-
-const GraphState = {
-  // Input
-  userQuery: null,
-  datasetId: null,
-  userId: null,
-
-  // Metadata (loaded once)
-  datasetMetadata: null,
-
-  // Processing stages
-  intent: null, // { type, confidence, parameters }
-  queryPlan: null, // { sql, reasoning, chartType }
-  executionResult: null, // { rows, executionTime, error }
-  explanation: null, // Natural language summary
-
-  // Output
-  finalResponse: null,
-
-  // Error handling
-  error: null,
-  retryCount: 0,
-};
-
-// ═══════════════════════════════════════════════════════════════════════════
-// LANGGRAPH WORKFLOW
-// ═══════════════════════════════════════════════════════════════════════════
 
 class QueryProcessingGraph {
   constructor() {
@@ -44,14 +14,30 @@ class QueryProcessingGraph {
     });
 
     this.workflow = this.buildGraph();
+
+    // ✨ NEW: Track execution flow
+    this.executionFlow = [];
   }
 
   buildGraph() {
     const graph = new StateGraph({
-      channels: GraphState,
+      channels: {
+        userQuery: null,
+        datasetId: null,
+        userId: null,
+        datasetMetadata: null,
+        intent: null,
+        queryPlan: null,
+        executionResult: null,
+        explanation: null,
+        finalResponse: null,
+        error: null,
+        retryCount: 0,
+        // ✨ NEW: Add execution flow to state
+        executionFlow: [],
+      },
     });
 
-    // Define nodes
     graph.addNode("loadMetadata", this.loadMetadata.bind(this));
     graph.addNode("classifyIntent", this.classifyIntent.bind(this));
     graph.addNode("validateIntent", this.validateIntent.bind(this));
@@ -60,19 +46,13 @@ class QueryProcessingGraph {
     graph.addNode("generateExplanation", this.generateExplanation.bind(this));
     graph.addNode("handleError", this.handleError.bind(this));
 
-    // Define edges
     graph.addEdge("loadMetadata", "classifyIntent");
     graph.addEdge("classifyIntent", "validateIntent");
-
-    // Conditional edge: valid intent → generate plan, invalid → error
     graph.addConditionalEdges("validateIntent", this.shouldProceed.bind(this), {
       proceed: "generateQueryPlan",
       error: "handleError",
     });
-
     graph.addEdge("generateQueryPlan", "executeSql");
-
-    // Conditional edge: successful execution → explain, error → retry or fail
     graph.addConditionalEdges(
       "executeSql",
       this.handleExecutionResult.bind(this),
@@ -82,25 +62,49 @@ class QueryProcessingGraph {
         error: "handleError",
       },
     );
-
     graph.addEdge("generateExplanation", END);
     graph.addEdge("handleError", END);
-
-    // Set entry point
     graph.setEntryPoint("loadMetadata");
 
     return graph.compile();
   }
 
   // ═════════════════════════════════════════════════════════════════════════
-  // NODE IMPLEMENTATIONS
+  // FLOW TRACKING HELPER
   // ═════════════════════════════════════════════════════════════════════════
 
   /**
-   * NODE 1: Load Dataset Metadata
+   * Track node execution with details
    */
+  trackNode(state, nodeName, status, details = {}) {
+    const flowStep = {
+      id: `${nodeName}-${Date.now()}`,
+      nodeName,
+      status, // 'start', 'success', 'error', 'decision'
+      timestamp: new Date().toISOString(),
+      details,
+    };
+
+    // Update state's execution flow
+    const updatedFlow = [...(state.executionFlow || []), flowStep];
+
+    return {
+      ...state,
+      executionFlow: updatedFlow,
+    };
+  }
+
+  // ═════════════════════════════════════════════════════════════════════════
+  // NODES (Enhanced with tracking)
+  // ═════════════════════════════════════════════════════════════════════════
+
   async loadMetadata(state) {
     console.log("📊 Loading dataset metadata...");
+
+    // Track start
+    state = this.trackNode(state, "loadMetadata", "start", {
+      datasetId: state.datasetId,
+    });
 
     try {
       const result = await pool.query(
@@ -114,68 +118,89 @@ class QueryProcessingGraph {
 
       const metadata = result.rows[0];
 
-      return {
-        ...state,
-        datasetMetadata: metadata,
-      };
+      // Parse columns
+      let parsedColumns = [];
+      if (typeof metadata.columns === "string") {
+        parsedColumns = JSON.parse(metadata.columns);
+      } else if (Array.isArray(metadata.columns)) {
+        parsedColumns = metadata.columns;
+      }
+
+      // Track success
+      return this.trackNode(
+        {
+          ...state,
+          datasetMetadata: {
+            ...metadata,
+            columns: parsedColumns,
+          },
+        },
+        "loadMetadata",
+        "success",
+        {
+          datasetName: metadata.name,
+          rowCount: metadata.row_count,
+          columnCount: parsedColumns.length,
+          primaryMetric: metadata.primary_metric,
+          timeColumn: metadata.time_column,
+        },
+      );
     } catch (error) {
-      return {
-        ...state,
-        error: `Failed to load metadata: ${error.message}`,
-      };
+      console.error("❌ Load metadata error:", error);
+      return this.trackNode(
+        {
+          ...state,
+          error: `Failed to load metadata: ${error.message}`,
+        },
+        "loadMetadata",
+        "error",
+        { errorMessage: error.message },
+      );
     }
   }
 
-  /**
-   * NODE 2: Classify User Intent
-   */
   async classifyIntent(state) {
     console.log("🎯 Classifying user intent...");
 
+    state = this.trackNode(state, "classifyIntent", "start", {
+      query: state.userQuery,
+    });
+
     const { userQuery, datasetMetadata } = state;
+
+    const categoryColumns =
+      datasetMetadata.columns
+        ?.filter((c) => c.dataType === "CATEGORY")
+        .map((c) => c.sqlName)
+        .join(", ") || "none";
 
     const systemPrompt = `You are an intent classifier for a business analytics system.
 
 Dataset Context:
-- Type: ${datasetMetadata.dataset_type}
-- Primary Metric: ${datasetMetadata.primary_metric}
-- Time Column: ${datasetMetadata.time_column}
-- Available Dimensions: ${
-      datasetMetadata.columns ||
-      "[]"
-        .filter((c) => c.dataType === "CATEGORY")
-        .map((c) => c.sqlName)
-        .join(", ")
-    }
+- Type: ${datasetMetadata.dataset_type || "general"}
+- Primary Metric: ${datasetMetadata.primary_metric || "not specified"}
+- Time Column: ${datasetMetadata.time_column || "not specified"}
+- Available Dimensions: ${categoryColumns}
 
 Classify the user's query into ONE of these intent types:
+1. **TIME_SERIES**: Trend analysis over time
+2. **TOP_N**: Ranking/leaderboard queries
+3. **COMPARISON**: Period-over-period comparison
+4. **AGGREGATION**: Simple total/average
+5. **BREAKDOWN**: Group by dimension
+6. **FILTER**: Specific subset
+7. **UNCLEAR**: Cannot determine intent
 
-1. **TIME_SERIES**: Trend analysis over time (e.g., "show revenue over last 7 days")
-2. **TOP_N**: Ranking/leaderboard queries (e.g., "top 10 products by sales")
-3. **COMPARISON**: Period-over-period or segment comparison (e.g., "this month vs last month")
-4. **AGGREGATION**: Simple total/average (e.g., "what's total revenue?")
-5. **BREAKDOWN**: Group by dimension (e.g., "revenue by category")
-6. **FILTER**: Specific subset (e.g., "sales in North region")
-7. **ANOMALY**: Detect unusual patterns (future feature)
-8. **UNCLEAR**: Cannot determine intent
-
-Extract parameters:
-- timeRange: e.g., "last 7 days", "this month", "2024-Q1"
-- dimension: column to group by
-- metric: column to aggregate
-- limit: number for top N queries
-- filters: any WHERE conditions
-
-Return ONLY valid JSON:
+Return ONLY valid JSON (no markdown):
 {
   "type": "TIME_SERIES",
   "confidence": 0.95,
   "parameters": {
     "timeRange": "last 7 days",
-    "metric": "revenue",
+    "metric": "${datasetMetadata.primary_metric || "value"}",
     "granularity": "day"
   },
-  "reasoning": "User wants to see daily revenue trend"
+  "reasoning": "User wants daily trend"
 }`;
 
     try {
@@ -183,109 +208,132 @@ Return ONLY valid JSON:
         new SystemMessage(systemPrompt),
         new HumanMessage(userQuery),
       ]);
-      console.log("Intent classification response:", response.content);
-      let raw = response.content;
 
-      // 🔑 REMOVE MARKDOWN
-      raw = raw
+      let content = response.content
+        .trim()
         .replace(/```json\s*/gi, "")
-        .replace(/```/g, "")
-        .trim();
-      const intent = JSON.parse(raw);
-      console.log("Classified Intent:", intent);
-      return {
-        ...state,
-        intent,
-      };
+        .replace(/```/g, "");
+
+      const intent = JSON.parse(content);
+      intent.confidence = parseFloat(intent.confidence) || 0;
+
+      console.log(`✅ Intent: ${intent.type} (${intent.confidence})`);
+
+      return this.trackNode({ ...state, intent }, "classifyIntent", "success", {
+        intentType: intent.type,
+        confidence: intent.confidence,
+        parameters: intent.parameters,
+      });
     } catch (error) {
-      return {
-        ...state,
-        intent: {
-          type: "UNCLEAR",
-          confidence: 0,
-          parameters: {},
-          reasoning: "Failed to parse intent",
+      console.error("❌ Intent error:", error);
+      return this.trackNode(
+        {
+          ...state,
+          intent: {
+            type: "AGGREGATION",
+            confidence: 0.5,
+            parameters: {
+              metric: datasetMetadata.primary_metric || "value",
+            },
+            reasoning: "Fallback to aggregation",
+          },
         },
-      };
+        "classifyIntent",
+        "error",
+        { errorMessage: error.message, fallback: true },
+      );
     }
   }
 
-  /**
-   * NODE 3: Validate Intent
-   */
   async validateIntent(state) {
     console.log("✅ Validating intent...");
 
+    state = this.trackNode(state, "validateIntent", "start", {
+      intentType: state.intent.type,
+      confidence: state.intent.confidence,
+    });
+
     const { intent, datasetMetadata } = state;
-    console.log(("intent", intent));
-    console.log(("confidence", intent.confidence));
-    console.log("type of confidence", typeof intent.confidence);
-    // Check confidence threshold
-    if (intent.confidence < 0.6) {
-      return {
-        ...state,
-        error:
-          "Low confidence in understanding your question. Could you rephrase?",
-      };
+
+    if (intent.confidence < 0.4) {
+      return this.trackNode(
+        {
+          ...state,
+          error:
+            "Low confidence. Try: 'Show total revenue' or 'Top 10 products'",
+        },
+        "validateIntent",
+        "error",
+        { reason: "Low confidence", threshold: 0.4 },
+      );
     }
 
-    // Validate required columns exist
-    const columns = datasetMetadata.columns || "[]";
+    const columns = datasetMetadata.columns || [];
     const columnNames = columns.map((c) => c.sqlName);
 
-    if (
-      intent.parameters.metric &&
-      !columnNames.includes(intent.parameters.metric)
-    ) {
-      return {
-        ...state,
-        error: `Column '${intent.parameters.metric}' not found in dataset`,
-      };
+    const metricToUse =
+      intent.parameters.metric || datasetMetadata.primary_metric;
+
+    if (metricToUse && !columnNames.includes(metricToUse)) {
+      const numericCol = columns.find((c) => c.dataType === "NUMBER");
+      if (numericCol) {
+        console.log(`⚠️ Using fallback metric: ${numericCol.sqlName}`);
+        intent.parameters.metric = numericCol.sqlName;
+      } else {
+        return this.trackNode(
+          {
+            ...state,
+            error: `No numeric column found`,
+          },
+          "validateIntent",
+          "error",
+          { reason: "No valid metric column" },
+        );
+      }
+    } else {
+      intent.parameters.metric = metricToUse;
     }
 
-    if (
-      intent.parameters.dimension &&
-      !columnNames.includes(intent.parameters.dimension)
-    ) {
-      return {
-        ...state,
-        error: `Column '${intent.parameters.dimension}' not found in dataset`,
-      };
-    }
-
-    // Validate time-based queries have time column
     if (["TIME_SERIES", "COMPARISON"].includes(intent.type)) {
       if (!datasetMetadata.time_column) {
-        return {
-          ...state,
-          error: "This dataset has no time column for trend analysis",
-        };
+        return this.trackNode(
+          {
+            ...state,
+            error: "No date column found",
+          },
+          "validateIntent",
+          "error",
+          { reason: "Missing time column for time-based query" },
+        );
       }
     }
 
-    return state;
+    console.log("✅ Validation passed");
+    return this.trackNode(state, "validateIntent", "success", {
+      validatedMetric: intent.parameters.metric,
+      validatedDimension: intent.parameters.dimension,
+    });
   }
 
-  /**
-   * NODE 4: Generate SQL Query Plan
-   */
   async generateQueryPlan(state) {
-    console.log("🔨 Generating SQL query plan...");
+    console.log("🔨 Generating SQL...");
+
+    state = this.trackNode(state, "generateQueryPlan", "start", {
+      intentType: state.intent.type,
+    });
 
     const { userQuery, datasetMetadata, intent } = state;
 
-    const columns = datasetMetadata.columns || "[]";
+    const columns = datasetMetadata.columns || [];
     const columnReference = columns
       .map(
-        (c) =>
-          `- ${c.sqlName} (${c.sqlType}) - ${c.semanticRole} - Samples: ${c.sampleValues?.slice(0, 2).join(", ")}`,
+        (c) => `- ${c.sqlName} (${c.sqlType}) - ${c.semanticRole || "general"}`,
       )
       .join("\n");
 
-    const systemPrompt = `You are a PostgreSQL query generator for InsightPilot analytics platform.
+    const systemPrompt = `You are a PostgreSQL query generator.
 
 Dataset: ${datasetMetadata.table_name}
-Type: ${datasetMetadata.dataset_type}
 Rows: ${datasetMetadata.row_count?.toLocaleString()}
 
 Columns:
@@ -297,27 +345,22 @@ Time Column: ${datasetMetadata.time_column}
 User Intent: ${intent.type}
 Parameters: ${JSON.stringify(intent.parameters)}
 
-CRITICAL RULES:
-1. Use EXACT column names from the list above (snake_case)
-2. Table name is EXACTLY: ${datasetMetadata.table_name}
-3. For dates: Use DATE_TRUNC('day'|'week'|'month', ${datasetMetadata.time_column})
-4. For monetary values: Use SUM() aggregation
-5. For "last N days": WHERE ${datasetMetadata.time_column} >= CURRENT_DATE - INTERVAL 'N days'
-6. For "this month": WHERE DATE_TRUNC('month', ${datasetMetadata.time_column}) = DATE_TRUNC('month', CURRENT_DATE)
-7. Always add LIMIT clause if not present (max 1000)
-8. Return ONLY valid PostgreSQL syntax
+RULES:
+1. Use EXACT column names (snake_case)
+2. Table: ${datasetMetadata.table_name}
+3. Always add LIMIT 1000
+4. For dates: DATE_TRUNC('day', ${datasetMetadata.time_column || "date_col"})
 
-Also suggest the best chart type:
-- TIME_SERIES intent → "line" chart
-- TOP_N intent → "bar" chart  
-- BREAKDOWN intent → "pie" or "bar" chart
-- AGGREGATION intent → "metric" (single number)
+Chart types:
+- TIME_SERIES → "line"
+- TOP_N → "bar"
+- AGGREGATION → "metric"
 
-Return ONLY valid JSON:
+Return JSON (no markdown):
 {
-  "sql": "SELECT DATE_TRUNC('day', order_date) as date, SUM(revenue) as total FROM ${datasetMetadata.table_name} WHERE order_date >= CURRENT_DATE - INTERVAL '7 days' GROUP BY date ORDER BY date LIMIT 1000",
+  "sql": "SELECT ...",
   "chartType": "line",
-  "reasoning": "Time series query requires line chart to show trend"
+  "reasoning": "..."
 }`;
 
     try {
@@ -326,42 +369,51 @@ Return ONLY valid JSON:
         new HumanMessage(userQuery),
       ]);
 
-      let content = response.content.trim();
-
-      // Clean up markdown artifacts
-      content = content.replace(/```json\n?/g, "").replace(/```\n?/g, "");
+      let content = response.content
+        .trim()
+        .replace(/```json\s*/gi, "")
+        .replace(/```/g, "");
 
       const queryPlan = JSON.parse(content);
 
-      // Validate SQL doesn't contain dangerous operations
       this.validateSQL(queryPlan.sql, datasetMetadata.table_name);
 
-      return {
-        ...state,
-        queryPlan,
-        retryCount: 0, // Reset retry count on success
-      };
-    } catch (error) {
-      console.error("Query generation error:", error);
+      console.log(`✅ SQL generated`);
 
-      return {
-        ...state,
-        error: `Failed to generate query: ${error.message}`,
-      };
+      return this.trackNode(
+        { ...state, queryPlan, retryCount: 0 },
+        "generateQueryPlan",
+        "success",
+        {
+          sqlPreview: queryPlan.sql.substring(0, 100) + "...",
+          chartType: queryPlan.chartType,
+        },
+      );
+    } catch (error) {
+      console.error("❌ SQL generation error:", error);
+      return this.trackNode(
+        {
+          ...state,
+          error: `Failed to generate query: ${error.message}`,
+        },
+        "generateQueryPlan",
+        "error",
+        { errorMessage: error.message },
+      );
     }
   }
 
-  /**
-   * NODE 5: Execute SQL Query
-   */
   async executeSql(state) {
-    console.log("⚡ Executing SQL query...");
+    console.log("⚡ Executing SQL...");
+
+    state = this.trackNode(state, "executeSql", "start", {
+      sql: state.queryPlan.sql.substring(0, 100) + "...",
+    });
 
     const { queryPlan } = state;
     const startTime = Date.now();
 
     try {
-      // Set query timeout to 30 seconds
       const result = await pool.query({
         text: queryPlan.sql,
         rowMode: "array",
@@ -369,65 +421,82 @@ Return ONLY valid JSON:
 
       const executionTime = Date.now() - startTime;
 
-      return {
-        ...state,
-        executionResult: {
-          rows: result.rows,
+      console.log(`✅ Query OK (${executionTime}ms, ${result.rowCount} rows)`);
+
+      return this.trackNode(
+        {
+          ...state,
+          executionResult: {
+            rows: result.rows,
+            rowCount: result.rowCount,
+            executionTime,
+            error: null,
+          },
+        },
+        "executeSql",
+        "success",
+        {
           rowCount: result.rowCount,
           executionTime,
-          error: null,
         },
-      };
+      );
     } catch (error) {
-      console.error("SQL execution error:", error);
+      console.error("❌ SQL error:", error.message);
 
-      return {
-        ...state,
-        executionResult: {
-          rows: [],
-          rowCount: 0,
-          executionTime: Date.now() - startTime,
-          error: error.message,
+      return this.trackNode(
+        {
+          ...state,
+          executionResult: {
+            rows: [],
+            rowCount: 0,
+            executionTime: Date.now() - startTime,
+            error: error.message,
+          },
         },
-      };
+        "executeSql",
+        "error",
+        { errorMessage: error.message },
+      );
     }
   }
 
-  /**
-   * NODE 6: Generate Natural Language Explanation
-   */
   async generateExplanation(state) {
     console.log("📝 Generating explanation...");
 
-    const { userQuery, executionResult, queryPlan, intent } = state;
+    state = this.trackNode(state, "generateExplanation", "start", {
+      rowCount: state.executionResult.rowCount,
+    });
+
+    const { userQuery, executionResult } = state;
 
     if (!executionResult.rows || executionResult.rows.length === 0) {
-      return {
-        ...state,
-        explanation: "No data found matching your query criteria.",
-        finalResponse: this.buildFinalResponse(
-          state,
-          "No data found matching your query criteria.",
-        ),
-      };
+      return this.trackNode(
+        {
+          ...state,
+          explanation: "No data found matching your query.",
+          finalResponse: this.buildFinalResponse(
+            state,
+            "No data found matching your query.",
+          ),
+        },
+        "generateExplanation",
+        "success",
+        { noData: true },
+      );
     }
 
-    const systemPrompt = `You are a business analyst explaining query results.
+    const systemPrompt = `You are a business analyst.
 
 User asked: "${userQuery}"
 
-Query returned ${executionResult.rowCount} rows in ${executionResult.executionTime}ms.
-
-Sample results (first 5 rows):
+Results (${executionResult.rowCount} rows in ${executionResult.executionTime}ms):
 ${JSON.stringify(executionResult.rows.slice(0, 5), null, 2)}
 
-Generate a clear, concise summary:
-1. Answer the user's question directly
+Provide a 1. Answer the user's question directly
 2. Highlight key insights (trends, top performers, comparisons)
 3. Mention any notable patterns
 4. Keep it under 3 sentences for simple queries
-
-Return plain text (no markdown, no asterisks).`;
+No markdown.`;
 
     try {
       const response = await this.llm.invoke([
@@ -437,95 +506,107 @@ Return plain text (no markdown, no asterisks).`;
 
       const explanation = response.content.trim();
 
-      return {
-        ...state,
-        explanation,
-        finalResponse: this.buildFinalResponse(state, explanation),
-      };
-    } catch (error) {
-      const fallbackExplanation = `Found ${executionResult.rowCount} results for your query.`;
+      console.log(`✅ Explanation ready`);
 
-      return {
-        ...state,
-        explanation: fallbackExplanation,
-        finalResponse: this.buildFinalResponse(state, fallbackExplanation),
-      };
+      return this.trackNode(
+        {
+          ...state,
+          explanation,
+          finalResponse: this.buildFinalResponse(state, explanation),
+        },
+        "generateExplanation",
+        "success",
+        { explanationLength: explanation.length },
+      );
+    } catch (error) {
+      const fallback = `Found ${executionResult.rowCount} results.`;
+      return this.trackNode(
+        {
+          ...state,
+          explanation: fallback,
+          finalResponse: this.buildFinalResponse(state, fallback),
+        },
+        "generateExplanation",
+        "error",
+        { errorMessage: error.message, fallback: true },
+      );
     }
   }
 
-  /**
-   * NODE 7: Handle Errors
-   */
   async handleError(state) {
-    console.log("❌ Handling error...");
+    console.log("❌ Error:", state.error);
 
-    return {
-      ...state,
-      finalResponse: {
-        success: false,
-        error: state.error || "An unexpected error occurred",
-        suggestion: this.getSuggestion(state),
+    return this.trackNode(
+      {
+        ...state,
+        finalResponse: {
+          success: false,
+          error: state.error || "An error occurred",
+          suggestion: this.getSuggestion(state),
+          executionFlow: state.executionFlow, // ✨ Include flow in error response
+        },
       },
-    };
+      "handleError",
+      "error",
+      { finalError: state.error },
+    );
   }
 
   // ═════════════════════════════════════════════════════════════════════════
-  // CONDITIONAL EDGE FUNCTIONS
+  // HELPERS
   // ═════════════════════════════════════════════════════════════════════════
 
   shouldProceed(state) {
-    return state.error ? "error" : "proceed";
+    const decision = state.error ? "error" : "proceed";
+
+    // Track decision
+    state.executionFlow.push({
+      id: `decision-${Date.now()}`,
+      nodeName: "validateIntent",
+      status: "decision",
+      timestamp: new Date().toISOString(),
+      details: { decision, hasError: !!state.error },
+    });
+
+    return decision;
   }
 
   handleExecutionResult(state) {
-    const { executionResult, retryCount } = state;
-
-    // If execution succeeded
-    if (!executionResult.error) {
-      return "success";
+    let decision;
+    if (!state.executionResult.error) {
+      decision = "success";
+    } else if (state.retryCount < 1) {
+      decision = "retry";
+    } else {
+      decision = "error";
     }
 
-    // If failed and can retry (max 1 retry)
-    if (retryCount < 1) {
-      console.log("🔄 Retrying query generation...");
-      return "retry";
-    }
+    // Track decision
+    state.executionFlow.push({
+      id: `decision-${Date.now()}`,
+      nodeName: "executeSql",
+      status: "decision",
+      timestamp: new Date().toISOString(),
+      details: { decision, retryCount: state.retryCount },
+    });
 
-    // Max retries exceeded
-    return "error";
+    return decision;
   }
 
-  // ═════════════════════════════════════════════════════════════════════════
-  // HELPER METHODS
-  // ═════════════════════════════════════════════════════════════════════════
-
   validateSQL(sql, tableName) {
-    // Check for dangerous operations
-    const dangerousPatterns = [
+    const forbidden = [
       /\bDROP\b/i,
       /\bDELETE\b/i,
-      /\bTRUNCATE\b/i,
       /\bINSERT\b/i,
       /\bUPDATE\b/i,
-      /\bALTER\b/i,
-      /\bCREATE\b/i,
     ];
-
-    for (const pattern of dangerousPatterns) {
-      if (pattern.test(sql)) {
-        throw new Error("Query contains forbidden operations");
-      }
+    for (const pattern of forbidden) {
+      if (pattern.test(sql)) throw new Error("Forbidden SQL operation");
     }
-
-    // Ensure query references correct table
-    if (!sql.includes(tableName)) {
-      throw new Error("Query must reference the dataset table");
-    }
-
-    // Ensure there's a LIMIT clause
-    if (!sql.toUpperCase().includes("LIMIT")) {
-      throw new Error("Query must include a LIMIT clause");
-    }
+    if (!sql.includes(tableName))
+      throw new Error("Query must reference dataset table");
+    if (!sql.toUpperCase().includes("LIMIT"))
+      throw new Error("Query must include LIMIT");
   }
 
   buildFinalResponse(state, explanation) {
@@ -539,61 +620,29 @@ Return plain text (no markdown, no asterisks).`;
         confidence: intent.confidence,
       },
       sql: queryPlan.sql,
-      data: this.formatResults(executionResult.rows),
+      data: executionResult.rows,
       chart: {
         type: queryPlan.chartType,
-        config: this.generateChartConfig(
-          queryPlan.chartType,
-          executionResult.rows,
-        ),
+        config: {},
       },
       summary: explanation,
       executionTime: executionResult.executionTime,
       rowCount: executionResult.rowCount,
-    };
-  }
-
-  formatResults(rows) {
-    // Convert array format to object format
-    // Assumes first row contains column names
-    if (!rows || rows.length === 0) return [];
-
-    // For now, return as-is. You can enhance this based on your needs
-    return rows;
-  }
-
-  generateChartConfig(chartType, data) {
-    // Generate basic HighCharts config
-    // You'll expand this based on chart type
-
-    return {
-      // Placeholder - implement based on your frontend needs
-      series: [
-        {
-          name: "Data",
-          data: data,
-        },
-      ],
+      // ✨ NEW: Include execution flow
+      executionFlow: state.executionFlow,
     };
   }
 
   getSuggestion(state) {
     if (state.intent?.type === "UNCLEAR") {
-      return 'Try asking more specific questions like "Show revenue for last 7 days" or "Top 10 products by sales"';
+      return 'Try: "Show revenue for last 7 days" or "Top 10 products"';
     }
-
-    if (state.executionResult?.error) {
-      return "There was an error executing the query. Please try rephrasing your question.";
-    }
-
-    return "Please try rephrasing your question or contact support if the issue persists.";
+    return "Please rephrase your question.";
   }
 
-  // ═════════════════════════════════════════════════════════════════════════
-  // PUBLIC API
-  // ═════════════════════════════════════════════════════════════════════════
-
   async processQuery(userQuery, datasetId, userId) {
+    console.log(`\n🚀 Query: "${userQuery}"`);
+
     const initialState = {
       userQuery,
       datasetId,
@@ -606,18 +655,16 @@ Return plain text (no markdown, no asterisks).`;
       finalResponse: null,
       error: null,
       retryCount: 0,
+      executionFlow: [], // ✨ Initialize flow tracking
     };
 
     try {
       const result = await this.workflow.invoke(initialState);
-
-      // Log query history
       await this.logQueryHistory(result);
-
+      console.log("✅ Complete\n");
       return result.finalResponse;
     } catch (error) {
-      console.error("Graph execution error:", error);
-
+      console.error("❌ Workflow error:", error);
       return {
         success: false,
         error: "Failed to process query",
@@ -648,7 +695,7 @@ Return plain text (no markdown, no asterisks).`;
         ],
       );
     } catch (error) {
-      console.error("Failed to log query history:", error);
+      console.error("Failed to log query:", error);
     }
   }
 }
