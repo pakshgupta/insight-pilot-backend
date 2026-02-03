@@ -5,7 +5,8 @@ import express from "express";
 const app = express();
 
 const corsOptions = {
-  origin: "*",
+  origin: "http://localhost:5173",
+  methods: ["GET", "PUT", "DELETE", "POST"],
   credentials: true,
 };
 

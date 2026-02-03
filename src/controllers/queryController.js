@@ -25,8 +25,9 @@ class QueryController {
   async askQuery(req, res) {
     try {
       const { query, datasetId } = req.body;
-      // const userId = req.user.id; // From auth middleware
-      const userId = "ef3f0898-ba03-4dbe-aa37-feff6599c352";
+
+      const userId = req.user.user_id;
+
       if (!userId) {
         throw new ApiError(404, "User not found");
       }
@@ -160,7 +161,7 @@ class QueryController {
   async rerunQuery(req, res) {
     try {
       const { queryId } = req.params;
-      const userId = req.user.id;
+      const userId = req.user.user_id;
 
       // Get original query
       const queryResult = await pool.query(

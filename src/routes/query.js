@@ -1,8 +1,9 @@
 import { Router } from "express";
 import queryController from "../controllers/queryController.js";
+import { authMiddleware } from "../middlewares/auth.js";
 const router = Router();
 
-// router.use(authMiddleware);
+router.use(authMiddleware);
 
 router.post("/ask", queryController.askQuery.bind(queryController));
 

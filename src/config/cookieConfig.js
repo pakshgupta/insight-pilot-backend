@@ -1,5 +1,6 @@
 export const cookieOptions = {
   httpOnly: true,
-  secure: true,
-  sameSite: "none",
+  secure: false,
+  // sameSite: "none",
+  sameSite: "lax",
 };

@@ -8,7 +8,6 @@ import Papa from "papaparse";
 
 import fs from "fs/promises";
 import { pool } from "../config/dbConfig.js";
-import { Dataset } from "../models/dataset.js";
 import InsightsAnalyser from "../services/InsightsAnalyser.js";
 import SchemaAnalyzer from "../services/SchemaAnalyser.js";
 
@@ -25,8 +24,11 @@ class DatasetController {
         return res.status(400).json({ error: "No file uploaded" });
       }
 
-      // const userId = req.user.id; // From auth middleware
-      const userId = "ef3f0898-ba03-4dbe-aa37-feff6599c352";
+      const userId = req.user.user_id;
+
+      if (!userId) {
+        throw new ApiError(401, "Unauthorized");
+      }
       const file = req.file;
 
       // Step 1: Parse CSV
@@ -84,25 +86,6 @@ class DatasetController {
         for (const [colName, meta] of Object.entries(schemaMetadata.columns)) {
           nullCounts[colName] = meta.nullCount ?? 0;
         }
-
-        await Dataset.create({
-          userId,
-          name: schemaMetadata.tableName,
-          datasetId,
-          tableSchema: {
-            columns: Object.keys(schemaMetadata.columns),
-            columnCount: Object.keys(schemaMetadata.columns).length,
-            inferredTypes,
-          },
-          stats: {
-            rowCount: schemaMetadata.rowCount,
-            nullCounts,
-          },
-          datasetType: schemaMetadata.businessContext.datasetType,
-          primaryMetric: schemaMetadata.businessContext.primaryMetric,
-          timeColumn: schemaMetadata.businessContext.timeColumn,
-          status: "ready",
-        });
       } catch (error) {
         console.error("something went wrong", error);
       }
@@ -728,13 +711,17 @@ class DatasetController {
    * GET /api/files/
    */
   async getCsvFiles(req, res) {
-    const result = await Dataset.find();
-    if (!result) {
+    // const result = await Dataset.find();
+    const result =
+      await pool.query(`SELECT id, user_id, name, original_filename, file_size_bytes, created_at 
+    FROM datasets WHERE source_type = 'csv_upload' ORDER BY created_at DESC`);
+    if (!result.rows || result.rows.length === 0) {
       throw new ApiError(500, "Something went wrong");
     }
+    const files = result.rows;
     return res
       .status(201)
-      .json(new ApiResponse(201, result, "All files fetched successfully"));
+      .json(new ApiResponse(201, files, "All files fetched successfully"));
   }
 
   async csvPreview(req, res) {

@@ -1,11 +1,13 @@
 import bcrypt from "bcrypt";
 import { cookieOptions } from "../config/cookieConfig.js";
+import { pool } from "../config/dbConfig.js";
 import { RefreshToken } from "../models/refreshToken.js";
 import { User } from "../models/user.js";
 import { AuthService } from "../services/authService.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
 import { asyncHandler } from "../utils/asyncHandler.js";
+import { comparePasswords } from "../utils/helper.js";
 
 export const register = asyncHandler(async (req, res) => {
   const { username, email, password } = req.body;
@@ -16,17 +18,36 @@ export const register = asyncHandler(async (req, res) => {
   if (existingUser) {
     throw new ApiError(409, "User already exist! please login");
   }
+
   const passwordHash = await bcrypt.hash(password, 12);
-  const user = await User.create({ username, email, passwordHash });
-  if (!user) {
+
+  let result;
+  try {
+    result = await pool.query(
+      `INSERT INTO users (username, email, password_hash)
+       VALUES ($1, $2, $3)
+       RETURNING id, username, email`,
+      [username, email, passwordHash],
+    );
+  } catch (err) {
+    // Unique violation (email already exists)
+    if (err.code === "23505") {
+      throw new ApiError(409, "User already exists, please login");
+    }
+    throw err;
+  }
+
+  if (!result.rows.length) {
     throw new ApiError(500, "Internal server error");
   }
+
+  const user = result.rows[0];
 
   const { accessToken, refreshToken } = await AuthService.createTokens(user, {
     ip: req.ip,
     ua: req.headers["user-agent"],
   });
-  user.save();
+
   return res
     .status(201)
     .cookie("accessToken", accessToken, cookieOptions)
@@ -34,9 +55,9 @@ export const register = asyncHandler(async (req, res) => {
     .json(
       new ApiResponse(
         201,
-        { id: user._id, username: user.username, email: user.email },
-        "User created successfully"
-      )
+        { id: user.id, username: user.username, email: user.email },
+        "User created successfully",
+      ),
     );
 });
 
@@ -45,23 +66,34 @@ export const login = asyncHandler(async (req, res) => {
   if (!email || !password) {
     throw new ApiError(400, "Email and password are required");
   }
-  const user = await User.findOne({ email });
-  if (!user) {
+
+  const result = await pool.query(
+    `SELECT id,password_hash FROM users WHERE email = $1`,
+    [email],
+  );
+
+  if (!result.rows.length) {
     throw new ApiError(401, "Invalid credentials");
   }
-  const isPasswordValid = await user.comparePassword(password);
+
+  const user = result.rows[0];
+
+  const isPasswordValid = await comparePasswords(password, user.password_hash);
+
   if (!isPasswordValid) {
     throw new ApiError(401, "Invalid credentials");
   }
+
   const tokens = await AuthService.createTokens(user, {
     ip: req.ip,
     ua: req.get("User-Agent"),
   });
+
   res
     .cookie("accessToken", tokens.accessToken, cookieOptions)
+    .cookie("refreshToken", tokens.refreshToken, cookieOptions)
     .status(200)
     .json(new ApiResponse(200, "Login successful"));
-  res.status(200).json({ message: "Login successful" });
 });
 
 export const logout = asyncHandler(async (req, res) => {
@@ -89,7 +121,7 @@ export const refreshToken = asyncHandler(async (req, res) => {
   await stored.deleteOne(); // 🔥 rotate token
   const tokens = await AuthService.createTokens(
     { _id: stored.userId },
-    { ip: req.ip, ua: req.headers["user-agent"] }
+    { ip: req.ip, ua: req.headers["user-agent"] },
   );
 
   res
