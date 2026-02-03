@@ -9,5 +9,5 @@ const router = Router();
 router.post("/register", loginLimiter, register);
 router.post("/login", loginLimiter, login);
 router.post("/logout", authMiddleware, csrfProtection, logout);
-router.post("/refresh", refreshToken);
+router.post("/refresh", authMiddleware, refreshToken);
 export default router;

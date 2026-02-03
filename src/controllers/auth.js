@@ -1,7 +1,6 @@
 import bcrypt from "bcrypt";
 import { cookieOptions } from "../config/cookieConfig.js";
 import { pool } from "../config/dbConfig.js";
-import { RefreshToken } from "../models/refreshToken.js";
 import { User } from "../models/user.js";
 import { AuthService } from "../services/authService.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -115,14 +114,17 @@ export const refreshToken = asyncHandler(async (req, res) => {
   }
   const tokenHash = hashToken(refreshToken);
 
-  const stored = await RefreshToken.findOne({ tokenHash });
-  if (!stored || stored.revokedAt) return res.sendStatus(403);
-
   await stored.deleteOne(); // 🔥 rotate token
-  const tokens = await AuthService.createTokens(
-    { _id: stored.userId },
-    { ip: req.ip, ua: req.headers["user-agent"] },
-  );
+
+  const user = {
+    id: req?.user?.user_id,
+    email: req?.user?.email,
+  };
+
+  const tokens = await AuthService.createTokens(user, {
+    ip: req.ip,
+    ua: req.headers["user-agent"],
+  });
 
   res
     .cookie("accessToken", tokens.accessToken, cookieOptions)

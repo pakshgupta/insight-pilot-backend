@@ -683,8 +683,8 @@ No markdown.`;
       await pool.query(
         `INSERT INTO query_history 
          (dataset_id, user_id, natural_language_query, generated_sql, 
-          execution_status, execution_time_ms, rows_returned, error_message, chart_type)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          execution_status, execution_time_ms, rows_returned, error_message, chart_type,summary)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,$10)`,
         [
           state.datasetId,
           state.userId,
@@ -695,6 +695,7 @@ No markdown.`;
           state.executionResult.rowCount,
           state.executionResult.error,
           state.queryPlan.chartType,
+          state.explanation || "",
         ],
       );
     } catch (error) {

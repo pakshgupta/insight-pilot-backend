@@ -132,7 +132,8 @@ class QueryController {
            execution_time_ms,
            rows_returned,
            chart_type,
-           created_at
+           created_at,
+           summary
          FROM query_history
          WHERE dataset_id = $1
          ORDER BY created_at DESC
