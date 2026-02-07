@@ -4,9 +4,10 @@ import express from "express";
 
 const app = express();
 
+const allowedOrigins = ["http://localhost:5173"];
+
 const corsOptions = {
-  origin: "http://localhost:5173",
-  methods: ["GET", "PUT", "DELETE", "POST"],
+  origin: allowedOrigins,
   credentials: true,
 };
 
