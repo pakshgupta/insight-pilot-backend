@@ -712,9 +712,26 @@ class DatasetController {
    */
   async getCsvFiles(req, res) {
     // const result = await Dataset.find();
-    const result =
-      await pool.query(`SELECT id, user_id, name, original_filename, row_count, file_size_bytes, created_at 
-    FROM datasets WHERE source_type = 'csv_upload' ORDER BY created_at DESC`);
+    const userId = req.user.user_id;
+    if (!userId) {
+      throw new ApiError(404, "User not found");
+    }
+    const result = await pool.query(
+      `SELECT 
+      id,
+      user_id,
+      name,
+      original_filename,
+      row_count,
+      file_size_bytes,
+      created_at
+   FROM datasets
+   WHERE source_type = 'csv_upload'
+     AND user_id = $1
+   ORDER BY created_at DESC`,
+      [userId],
+    );
+
     if (!result.rows || result.rows.length === 0) {
       throw new ApiError(500, "Something went wrong");
     }
