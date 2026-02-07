@@ -245,7 +245,7 @@ class QueryController {
     const primaryMetric = metadata.primary_metric;
     const timeColumn = metadata.time_column;
 
-    const columns = JSON.parse(metadata.columns || "[]");
+    const columns = metadata.columns || [];
     const dimensions = columns
       .filter(
         (c) => c.dataType === "CATEGORY" && c.statistics?.uniqueCount < 100,
