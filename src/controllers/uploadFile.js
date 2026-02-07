@@ -713,7 +713,7 @@ class DatasetController {
   async getCsvFiles(req, res) {
     // const result = await Dataset.find();
     const result =
-      await pool.query(`SELECT id, user_id, name, original_filename, file_size_bytes, created_at 
+      await pool.query(`SELECT id, user_id, name, original_filename, row_count, file_size_bytes, created_at 
     FROM datasets WHERE source_type = 'csv_upload' ORDER BY created_at DESC`);
     if (!result.rows || result.rows.length === 0) {
       throw new ApiError(500, "Something went wrong");
