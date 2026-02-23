@@ -6,6 +6,7 @@ export class AuthService {
     const accessToken = TokenService.generateAccessToken({
       userId: user.id,
       email: user.email,
+      isDemo: meta.isDemo ?? false,
     });
     const refreshToken = TokenService.generateRefreshToken();
     const refreshTokenHash = hashToken(refreshToken);

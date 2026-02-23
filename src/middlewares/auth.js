@@ -11,9 +11,11 @@ export const authMiddleware = asyncHandler(async (req, _, next) => {
   if (!payload) {
     throw new ApiError(401, "Unauthorized: Invalid token");
   }
+
   req.user = {
     user_id: payload.userId,
     email: payload.email,
+    isDemo: payload.isDemo,
   };
   next();
 });
