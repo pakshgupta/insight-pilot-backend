@@ -14,6 +14,7 @@ router.post(
 );
 router.post("/upload-on-cloudinary", upload.single("file"), uploadFile);
 router.get("/", datasetController.getCsvFiles.bind(datasetController));
+router.get("/test", datasetController.testapi.bind(datasetController));
 router.get(
   "/datasets/:id/preview",
   datasetController.csvPreview.bind(datasetController),
@@ -22,4 +23,5 @@ router.get(
   "/datasets/:id/insights",
   datasetController.getInsights.bind(datasetController),
 );
+
 export default router;

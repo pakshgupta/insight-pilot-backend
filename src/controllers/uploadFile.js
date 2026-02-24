@@ -90,6 +90,20 @@ class DatasetController {
         console.error("something went wrong", error);
       }
 
+      const dataQualityWarnings = Object.entries(schemaMetadata.columns)
+        .filter(([, meta]) => meta.typeValidation?.hasDataQualityIssue)
+        .map(([name, meta]) => ({
+          column: name,
+          warning: meta.typeValidation.warning,
+        }));
+
+      const multiValuedColumns = Object.entries(schemaMetadata.columns)
+        .filter(([, meta]) => meta.type === "MULTI_VALUE")
+        .map(([name, meta]) => ({
+          column: name,
+          delimiter: meta.delimiter,
+        }));
+
       // Return response
       res.status(201).json({
         success: true,
@@ -101,6 +115,9 @@ class DatasetController {
           datasetType: schemaMetadata.businessContext.datasetType,
           primaryMetric: schemaMetadata.businessContext.primaryMetric,
           timeColumn: schemaMetadata.businessContext.timeColumn,
+          foreignKeys: schemaMetadata.foreignKeys ?? [],
+          dataQualityWarnings,
+          multiValuedColumns,
         },
         message: "Dataset uploaded successfully. Insights are being generated.",
       });
@@ -142,10 +159,8 @@ class DatasetController {
    * Store dataset and column metadata in PostgreSQL
    */
   async storeDatasetMetadata(client, user_id, file, schemaMetadata) {
-    // async storeDatasetMetadata(client, file, schemaMetadata) {
     const { businessContext, rowCount, tableName } = schemaMetadata;
 
-    // Insert dataset record
     const datasetResult = await client.query(
       `INSERT INTO datasets 
        (user_id, name, table_name, dataset_type, row_count, primary_metric, time_column, 
@@ -169,12 +184,9 @@ class DatasetController {
 
     const datasetId = datasetResult.rows[0].id;
 
-    // Insert column metadata
     const columnEntries = Object.entries(schemaMetadata.columns);
     for (let i = 0; i < columnEntries.length; i++) {
       const [originalName, columnMeta] = columnEntries[i];
-
-      // Extract statistics based on column type
       const statistics = this.extractStatistics(columnMeta);
 
       await client.query(
@@ -194,10 +206,30 @@ class DatasetController {
           columnMeta.nullable,
           columnMeta.nullCount,
           columnMeta.nullPercentage,
-          columnMeta.distinctCount,
+          columnMeta.type === "MULTI_VALUE"
+            ? (columnMeta.uniqueTokenCount ?? null)
+            : columnMeta.distinctCount,
           JSON.stringify(statistics),
           JSON.stringify(columnMeta.aggregations?.recommended || []),
           JSON.stringify(columnMeta.sampleValues || []),
+        ],
+      );
+    }
+
+    const foreignKeys = schemaMetadata.foreignKeys ?? [];
+    for (const fk of foreignKeys) {
+      await client.query(
+        `INSERT INTO dataset_foreign_keys
+         (dataset_id, column_name, referenced_table, referenced_column, confidence, basis)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT DO NOTHING`,
+        [
+          datasetId,
+          fk.column,
+          fk.likelyReferences.table,
+          fk.likelyReferences.column,
+          fk.confidence,
+          fk.basis,
         ],
       );
     }
@@ -232,6 +264,21 @@ class DatasetController {
       stats.cardinality = columnMeta.cardinality;
       stats.topValues = columnMeta.topValues;
       stats.isBoolean = columnMeta.isBoolean;
+    } else if (columnMeta.type === "MULTI_VALUE") {
+      stats.delimiter = columnMeta.delimiter;
+      stats.uniqueTokenCount = columnMeta.uniqueTokenCount;
+      stats.topTokens = columnMeta.topTokens;
+      stats.sqlHints = columnMeta.sqlHints;
+    }
+
+    if (columnMeta.typeValidation) {
+      stats.typeValidation = {
+        conformanceRate: columnMeta.typeValidation.conformanceRate,
+        invalidCount: columnMeta.typeValidation.invalidCount,
+        invalidSamples: columnMeta.typeValidation.invalidSamples,
+        hasDataQualityIssue: columnMeta.typeValidation.hasDataQualityIssue,
+        warning: columnMeta.typeValidation.warning,
+      };
     }
 
     return stats;
@@ -243,14 +290,11 @@ class DatasetController {
   async createDataTable(client, schemaMetadata) {
     const { tableName, sqlSchema } = schemaMetadata;
 
-    // Drop table if exists (for re-uploads)
     await client.query(`DROP TABLE IF EXISTS ${tableName}`);
 
     console.log(`Creating table ${schemaMetadata.sqlSchema.createTableSQL}`);
-    // Create table
     await client.query(schemaMetadata.sqlSchema.createTableSQL);
 
-    // Create recommended indexes
     for (const indexSQL of schemaMetadata.sqlSchema.indexes) {
       await client.query(indexSQL);
     }
@@ -271,7 +315,7 @@ class DatasetController {
       const placeholders = [];
       let paramCounter = 1;
 
-      batch.forEach((row, rowIndex) => {
+      batch.forEach((row) => {
         const rowPlaceholders = [];
 
         Object.keys(columns).forEach((originalName) => {
@@ -307,6 +351,8 @@ class DatasetController {
         return parseFloat(value);
       case "DATE":
         return new Date(value);
+      case "MULTI_VALUE":
+        return String(value);
       case "CATEGORY":
       case "TEXT":
       default:
@@ -316,6 +362,7 @@ class DatasetController {
 
   /**
    * Generate default insights (async process)
+   * ── UPDATED: wires in anomaly detection, forecasting, and significance prioritization ──
    */
   async generateDefaultInsights(datasetId, schemaMetadata) {
     const client = await pool.connect();
@@ -331,7 +378,6 @@ class DatasetController {
         supportedAnalyses = [],
       } = businessContext;
 
-      // Get column metadata for SQL names - these are ORIGINAL column names
       const timeColMeta = timeColumn ? columns[timeColumn] : null;
       const metricColMeta = primaryMetric ? columns[primaryMetric] : null;
 
@@ -376,7 +422,6 @@ class DatasetController {
 
       // 3. TIME SERIES ANALYSIS - If date + metric exists
       if (timeColMeta && metricColMeta) {
-        // Daily/Weekly/Monthly trend
         const trend = await analyzer.safeGenerateInsight(
           () =>
             analyzer.generateTimeTrend(
@@ -391,7 +436,6 @@ class DatasetController {
         );
         if (trend) insights.push(trend);
 
-        // Moving average (smoothed trend)
         const movingAvg = await analyzer.safeGenerateInsight(
           () =>
             analyzer.generateMovingAverage(
@@ -406,7 +450,6 @@ class DatasetController {
         );
         if (movingAvg) insights.push(movingAvg);
 
-        // Growth rate analysis
         const growth = await analyzer.safeGenerateInsight(
           () =>
             analyzer.generateGrowthRate(
@@ -420,11 +463,40 @@ class DatasetController {
           "Growth Rate",
         );
         if (growth) insights.push(growth);
+
+        // ── NEW: Anomaly Detection ────────────────────────────────────────
+        const anomaly = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateAnomalyDetection(
+              client,
+              datasetId,
+              tableName,
+              timeColMeta,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Anomaly Detection",
+        );
+        if (anomaly) insights.push(anomaly);
+
+        // ── NEW: Forecast ─────────────────────────────────────────────────
+        const forecast = await analyzer.safeGenerateInsight(
+          () =>
+            analyzer.generateForecast(
+              client,
+              datasetId,
+              tableName,
+              timeColMeta,
+              metricColMeta,
+              primaryMetric,
+            ),
+          "Forecast",
+        );
+        if (forecast) insights.push(forecast);
       }
 
       // 4. DISTRIBUTION ANALYSIS
       if (metricColMeta) {
-        // Histogram - value distribution
         const dist = await analyzer.safeGenerateInsight(
           () =>
             analyzer.generateDistribution(
@@ -441,7 +513,6 @@ class DatasetController {
 
       // 5. CATEGORICAL BREAKDOWNS
       if (dimensions.length > 0 && metricColMeta) {
-        // Top N (Bar chart)
         const dim0Meta = columns[dimensions[0]];
         if (dim0Meta) {
           const topN = await analyzer.safeGenerateInsight(
@@ -459,7 +530,6 @@ class DatasetController {
           );
           if (topN) insights.push(topN);
 
-          // Pie chart for composition (if low cardinality)
           if (dim0Meta.uniqueCount <= 10) {
             const composition = await analyzer.safeGenerateInsight(
               () =>
@@ -478,7 +548,6 @@ class DatasetController {
           }
         }
 
-        // Multi-dimensional: Top N by 2 dimensions (stacked bar)
         if (dimensions.length > 1) {
           const dim1Meta = columns[dimensions[1]];
           if (dim0Meta && dim1Meta) {
@@ -526,7 +595,9 @@ class DatasetController {
 
       // 7. CORRELATION / SCATTER (if multiple numeric columns)
       const numericCols = Object.entries(columns)
-        .filter(([, meta]) => meta.type === "NUMBER")
+        .filter(
+          ([, meta]) => meta.type === "NUMBER" && meta.type !== "MULTI_VALUE",
+        )
         .map(([name]) => name);
 
       if (numericCols.length >= 2) {
@@ -570,10 +641,18 @@ class DatasetController {
         if (stats) insights.push(stats);
       }
 
-      // Store all insights in database
-      for (const insight of insights) {
-        if (!insight) continue; // Skip null insights
+      // ── NEW: Re-rank all insights by statistical significance before storing ──
+      // Filter nulls first — prioritizeBySignificance expects a clean array
+      const validInsights = insights.filter(Boolean);
+      const prioritizedInsights =
+        analyzer.prioritizeBySignificance(validInsights);
 
+      console.log(
+        `📊 Prioritized ${prioritizedInsights.length} insights by significance`,
+      );
+
+      // Store insights in database (already filtered and ranked)
+      for (const insight of prioritizedInsights) {
         try {
           await client.query(
             `INSERT INTO insights 
@@ -606,9 +685,9 @@ class DatasetController {
       ]);
 
       console.log(
-        `✅ Generated ${insights.length} insights for dataset ${datasetId}`,
+        `✅ Generated ${prioritizedInsights.length} insights for dataset ${datasetId}`,
       );
-      return insights;
+      return prioritizedInsights;
     } catch (error) {
       console.error("❌ Insight generation error:", error);
 
@@ -707,11 +786,10 @@ class DatasetController {
   }
 
   /**
-   * Get default insights for a dataset
+   * Get all CSV files for the authenticated user
    * GET /api/files/
    */
   async getCsvFiles(req, res) {
-    // const result = await Dataset.find();
     const userId = req.user.user_id;
     if (!userId) {
       throw new ApiError(404, "User not found");
@@ -790,6 +868,120 @@ class DatasetController {
         .json(new ApiResponse(200, data, "Data fetched successfully"));
     } finally {
       client.release();
+    }
+  }
+
+  // ── NEW ──────────────────────────────────────────────────────────────────
+  /**
+   * On-demand drill-down — called when a user clicks a chart data point.
+   * Does NOT persist to DB; returns the result immediately for rendering.
+   * POST /api/datasets/:id/drilldown
+   *
+   * Body:
+   * {
+   *   filterColumn:    "region",           // sql column that was clicked
+   *   filterValue:     "Europe",           // the value the user selected
+   *   breakdownColumn: "product_category", // secondary dimension to break by
+   *   metricColumn:    "revenue",          // sql column to aggregate
+   *   metricName:      "Revenue",          // display name (optional)
+   *   dateColumn:      "order_date",       // optional — triggers time-series drill
+   *   dateGranularity: "month"             // optional — "day" | "week" | "month"
+   * }
+   */
+  async getDrillDown(req, res) {
+    const { id: datasetId } = req.params;
+
+    if (!datasetId) {
+      return res.status(400).json({
+        success: false,
+        error: "datasetId is required",
+      });
+    }
+
+    const {
+      filterColumn,
+      filterValue,
+      breakdownColumn,
+      metricColumn,
+      metricName,
+      dateColumn = null,
+      dateGranularity = "day",
+    } = req.body;
+
+    // Validate required fields
+    if (!filterColumn || filterValue === undefined || !metricColumn) {
+      return res.status(400).json({
+        success: false,
+        error: "filterColumn, filterValue, and metricColumn are required",
+      });
+    }
+
+    if (!dateColumn && !breakdownColumn) {
+      return res.status(400).json({
+        success: false,
+        error: "Either breakdownColumn or dateColumn must be provided",
+      });
+    }
+
+    const client = await pool.connect();
+
+    try {
+      // Resolve the actual table name from the dataset record
+      const metaResult = await client.query(
+        `SELECT table_name FROM datasets WHERE id = $1`,
+        [datasetId],
+      );
+
+      if (metaResult.rowCount === 0) {
+        return res.status(404).json({
+          success: false,
+          error: "Dataset not found",
+        });
+      }
+
+      const tableName = metaResult.rows[0].table_name;
+      const analyzer = new InsightsAnalyser();
+
+      const insight = await analyzer.generateDrillDown(
+        client,
+        parseInt(datasetId, 10),
+        tableName,
+        {
+          filterColumn,
+          filterValue,
+          breakdownColumn,
+          metricColumn,
+          metricName: metricName || metricColumn,
+          dateColumn,
+          dateGranularity,
+        },
+      );
+
+      return res.status(200).json({
+        success: true,
+        insight,
+      });
+    } catch (error) {
+      console.error("Drill-down error:", error);
+      return res.status(500).json({
+        success: false,
+        error: error.message || "Failed to generate drill-down",
+      });
+    } finally {
+      client.release();
+    }
+  }
+  testapi(_, res) {
+    try {
+      return res.status(200).json({
+        success: true,
+        message: "Test API endpoint working",
+      });
+    } catch (error) {
+      return res.status(500).json({
+        success: false,
+        error: error.message || "Failed to test API endpoint",
+      });
     }
   }
 }
