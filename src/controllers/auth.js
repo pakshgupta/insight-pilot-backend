@@ -67,7 +67,7 @@ export const login = asyncHandler(async (req, res) => {
   }
 
   const result = await pool.query(
-    `SELECT id,password_hash FROM users WHERE email = $1`,
+    `SELECT id, username, email, password_hash FROM users WHERE email = $1`,
     [email],
   );
 
@@ -92,7 +92,13 @@ export const login = asyncHandler(async (req, res) => {
     .cookie("accessToken", tokens.accessToken, cookieOptions)
     .cookie("refreshToken", tokens.refreshToken, cookieOptions)
     .status(200)
-    .json(new ApiResponse(200, "Login successful"));
+    .json(
+      new ApiResponse(
+        200,
+        { id: user.id, username: user.username, email: user.email },
+        "Login successful",
+      ),
+    );
 });
 
 export const logout = asyncHandler(async (req, res) => {
@@ -100,27 +106,47 @@ export const logout = asyncHandler(async (req, res) => {
   if (!user_id) {
     throw new ApiError(401, "Unauthorized");
   }
+
+  // Optional: Invalidate refresh token in database
+  // await AuthService.revokeRefreshToken(user_id);
+
   res
     .clearCookie("accessToken", cookieOptions)
     .clearCookie("refreshToken", cookieOptions)
     .status(200)
-    .json(new ApiResponse(200, "Logout successful"));
+    .json(new ApiResponse(200, null, "Logout successful"));
 });
 
 export const refreshToken = asyncHandler(async (req, res) => {
-  const { refreshToken } = req.cookies.refreshToken;
+  const refreshToken = req.cookies.refreshToken;
+
   if (!refreshToken) {
     throw new ApiError(401, "Unauthorized: No refresh token provided");
   }
-  const tokenHash = hashToken(refreshToken);
 
-  await stored.deleteOne(); // 🔥 rotate token
+  // Verify refresh token from database
+  const storedToken = await AuthService.verifyRefreshToken(refreshToken);
 
-  const user = {
-    id: req?.user?.user_id,
-    email: req?.user?.email,
-  };
+  if (!storedToken) {
+    throw new ApiError(401, "Invalid or expired refresh token");
+  }
 
+  // Get user details
+  const result = await pool.query(
+    `SELECT id, username, email FROM users WHERE id = $1`,
+    [storedToken.user_id],
+  );
+
+  if (!result.rows.length) {
+    throw new ApiError(401, "User not found");
+  }
+
+  const user = result.rows[0];
+
+  // Revoke old refresh token
+  await AuthService.revokeRefreshToken(refreshToken);
+
+  // Create new tokens
   const tokens = await AuthService.createTokens(user, {
     ip: req.ip,
     ua: req.headers["user-agent"],
@@ -129,5 +155,33 @@ export const refreshToken = asyncHandler(async (req, res) => {
   res
     .cookie("accessToken", tokens.accessToken, cookieOptions)
     .cookie("refreshToken", tokens.refreshToken, cookieOptions)
-    .json({ success: true });
+    .status(200)
+    .json(new ApiResponse(200, null, "Token refreshed successfully"));
+});
+
+// NEW: Verify authentication endpoint
+export const verify = asyncHandler(async (req, res) => {
+  // This endpoint is protected by authMiddleware
+  // If we reach here, the token is valid
+  const { user_id, email } = req.user;
+  const result = await pool.query(
+    `SELECT id, username, email FROM users WHERE id = $1`,
+    [user_id],
+  );
+
+  if (!result.rows.length) {
+    throw new ApiError(401, "User not found");
+  }
+
+  const user = result.rows[0];
+
+  res
+    .status(200)
+    .json(
+      new ApiResponse(
+        200,
+        { id: user.id, username: user.username, email: user.email },
+        "Authentication verified",
+      ),
+    );
 });
