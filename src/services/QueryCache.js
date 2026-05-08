@@ -1,72 +1,50 @@
 import crypto from "crypto";
-import { pool } from "../config/dbConfig.js";
+import redisClient from "../config/redis.js";
 class QueryCache {
   constructor(ttlMinutes = 60) {
-    this.ttl = ttlMinutes;
+    this.ttl = ttlMinutes * 60;
   }
 
-  async get(queryHash, datasetId) {
-    const result = await pool.query(
-      `SELECT result_data, chart_config, created_at, query_text AS query, sql_query, summary, execution_time, row_count, execution_flow as executionFlow
-       FROM query_cache
-       WHERE query_hash = $1 
-         AND dataset_id = $2
-         AND created_at > NOW() - INTERVAL '${this.ttl} minutes'
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [queryHash, datasetId],
-    );
-    return result.rows[0] || null;
+  normalizeQuery(query) {
+    return query
+      .toLowerCase()
+      .trim()
+      .replace(/[^\w\s]/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/\b(show|me|please|can|you|give|find|display)\b/g, "")
+      .replace(/\bwhat is\b/g, "")
+      .replace(/\baverage\b/g, "avg")
+      .replace(/\s+/g, " ")
+      .trim();
   }
 
-  async set(
-    queryHash,
-    datasetId,
-    data,
-    chartConfig,
-    query,
-    sql,
-    summary,
-    executionTime,
-    rowCount,
-    executionFlow,
-  ) {
-    await pool.query(
-      `    INSERT INTO query_cache (
-      query_hash,
-      dataset_id,
-      result_data,
-      chart_config,
-      query_text,
-      sql_query,
-      summary,
-      execution_time,
-      row_count,
-      execution_flow
-    )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-       ON CONFLICT (query_hash, dataset_id) 
-       DO UPDATE SET result_data = $3, chart_config = $4, query_text = $5, sql_query = $6, summary = $7, execution_time = $8, row_count = $9, execution_flow = $10`,
-      [
-        queryHash,
-        datasetId,
-        JSON.stringify(data),
-        JSON.stringify(chartConfig),
-        query,
-        sql,
-        summary || null,
-        executionTime || null,
-        rowCount || null,
-        JSON.stringify(executionFlow) || null,
-      ],
-    );
-  }
+  generateCacheKey(query, datasetId) {
+    const normalized = this.normalizeQuery(query);
 
-  hashQuery(query) {
     return crypto
-      .createHash("md5")
-      .update(query.toLowerCase().trim())
+      .createHash("sha256")
+      .update(`${datasetId}:${normalized}`)
       .digest("hex");
+  }
+
+  async get(query, datasetId) {
+    const normalized = this.normalizeQuery(query);
+
+    const key = this.generateCacheKey(query, datasetId);
+
+    const cached = await redisClient.get(key);
+
+    if (!cached) return null;
+
+    return JSON.parse(cached);
+  }
+
+  async set(query, datasetId, value) {
+    const normalized = this.normalizeQuery(query);
+
+    const key = this.generateCacheKey(query, datasetId);
+
+    await redisClient.setEx(key, this.ttl, JSON.stringify(value));
   }
 }
 

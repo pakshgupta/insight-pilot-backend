@@ -39,42 +39,38 @@ class QueryController {
         });
       }
 
-      // Process query through LangGraph
-      console.log(`Processing query: "${query}" for dataset ${datasetId}`);
-
       const metadata = await this.dataset.getDatasetMetadataById(datasetId);
 
       // 2️⃣ Check cache
-      const queryHash = this.cache.hashQuery(query);
-      const cached = await this.cache.get(queryHash, datasetId);
+      const cached = await this.cache.get(query, datasetId);
       if (cached) {
         return res.json({
           success: true,
           cached: true,
-          data: cached.result_data,
-          chart: cached.chart_config,
+          data: cached.data,
+          chart: cached.chart,
           query: cached.query,
-          sql: cached.sql_query,
+          sql: cached.sql,
           summary: cached.summary,
-          executionTime: cached.execution_time,
-          rowCount: cached.row_count,
-          executionFlow: cached.executionflow,
+          executionTime: cached.executionTime,
+          rowCount: cached.rowCount,
+          executionFlow: cached.executionFlow,
         });
       }
 
       // 3️⃣ Try simple pattern match (no LLM)
       const simpleResult = await this.simpleMatcher.match(query, metadata);
       if (simpleResult) {
-        await this.cache.set(
-          queryHash,
-          datasetId,
-          simpleResult.data,
-          simpleResult.chart,
-          simpleResult.query,
-          // simpleResult.summery,
-          // simpleResult.executionTime,
-          // simpleResult.rowCount,
-        );
+        await this.cache.set(query, datasetId, {
+          data: simpleResult.data,
+          chart: simpleResult.chart,
+          query: simpleResult.query,
+          sql: simpleResult.sql || null,
+          summary: simpleResult.summary || null,
+          executionTime: simpleResult.executionTime || null,
+          rowCount: simpleResult.rowCount || null,
+          executionFlow: simpleResult.executionFlow || [],
+        });
         return res.json(simpleResult);
       }
 
@@ -83,22 +79,19 @@ class QueryController {
         datasetId,
         userId,
       );
-      console.log("Query processing result:", result);
 
       // Cache the result
       if (result.success) {
-        await this.cache.set(
-          queryHash,
-          datasetId,
-          result.data,
-          result.chart,
-          result.query,
-          result.sql,
-          result.summary,
-          result.executionTime,
-          result.rowCount,
-          result.executionFlow,
-        );
+        await this.cache.set(query, datasetId, {
+          data: result.data,
+          chart: result.chart,
+          query: result.query,
+          sql: result.sql,
+          summary: result.summary,
+          executionTime: result.executionTime,
+          rowCount: result.rowCount,
+          executionFlow: result.executionFlow,
+        });
       }
 
       // Return response
@@ -124,20 +117,25 @@ class QueryController {
       const { limit = 20 } = req.query;
 
       const result = await pool.query(
-        `SELECT 
-           id,
-           natural_language_query,
-           generated_sql,
-           execution_status,
-           execution_time_ms,
-           rows_returned,
-           chart_type,
-           created_at,
-           summary
-         FROM query_history
-         WHERE dataset_id = $1
-         ORDER BY created_at DESC
-         LIMIT $2`,
+        `SELECT *
+FROM (
+    SELECT DISTINCT ON (normalized_query)
+        id,
+        natural_language_query,
+        normalized_query,
+        generated_sql,
+        execution_status,
+        execution_time_ms,
+        rows_returned,
+        chart_type,
+        created_at,
+        summary
+    FROM query_history
+    WHERE dataset_id = $1
+    ORDER BY normalized_query, created_at DESC
+) latest_queries
+ORDER BY created_at DESC
+LIMIT $2`,
         [datasetId, limit],
       );
 
