@@ -19,6 +19,19 @@ class QueryProcessingGraph {
     this.executionFlow = [];
   }
 
+  normalizeQuery(query) {
+    return query
+      .toLowerCase()
+      .trim()
+      .replace(/[^\w\s]/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/\b(show|me|please|can|you|give|find|display)\b/g, "")
+      .replace(/\bwhat is\b/g, "")
+      .replace(/\baverage\b/g, "avg")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   buildGraph() {
     const graph = new StateGraph({
       channels: {
@@ -682,13 +695,25 @@ No markdown.`;
     try {
       await pool.query(
         `INSERT INTO query_history 
-         (dataset_id, user_id, natural_language_query, generated_sql, 
-          execution_status, execution_time_ms, rows_returned, error_message, chart_type,summary)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,$10)`,
+(
+  dataset_id,
+  user_id,
+  natural_language_query,
+  normalized_query,
+  generated_sql,
+  execution_status,
+  execution_time_ms,
+  rows_returned,
+  error_message,
+  chart_type,
+  summary
+)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
         [
           state.datasetId,
           state.userId,
           state.userQuery,
+          this.normalizeQuery(state.userQuery),
           state.queryPlan.sql,
           state.executionResult.error ? "error" : "success",
           state.executionResult.executionTime,
