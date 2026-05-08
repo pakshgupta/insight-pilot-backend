@@ -13,7 +13,7 @@ export const authMiddleware = asyncHandler(async (req, _, next) => {
   }
 
   req.user = {
-    user_id: payload.userId,
+    user_id: payload.user_id,
     email: payload.email,
     isDemo: payload.isDemo,
   };
