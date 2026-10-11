@@ -29,7 +29,7 @@ import fileRoute from "./routes/fileRoute.js";
 import queryRoute from "./routes/query.js";
 
 // Cheap, DB-free endpoint for wake-up pings and uptime monitors.
-app.get(["/health", "/api/v1/health"], (req, res) => {
+app.get(["/health", "/api/v1/health"], (_req, res) => {
   res.status(200).json({ status: "ok" });
 });
 

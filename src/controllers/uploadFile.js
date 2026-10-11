@@ -732,10 +732,9 @@ class DatasetController {
       [userId],
     );
 
-    if (!result.rows || result.rows.length === 0) {
-      throw new ApiError(500, "Something went wrong");
-    }
-    const files = result.rows;
+    // A brand-new account legitimately has no datasets yet: that's an empty
+    // list, not a server error.
+    const files = result.rows ?? [];
     return res
       .status(201)
       .json(new ApiResponse(201, files, "All files fetched successfully"));
