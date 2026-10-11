@@ -4,6 +4,10 @@ import express from "express";
 
 const app = express();
 
+// Render sits behind a proxy; without this every visitor shares one IP and
+// therefore one rate-limit bucket.
+app.set("trust proxy", 1);
+
 const allowedOrigins = [
   "http://localhost:5173",
   "https://insightpilot.pakshgupta.in",
@@ -23,6 +27,11 @@ app.use(cookieParser());
 import authRoute from "./routes/auth.js";
 import fileRoute from "./routes/fileRoute.js";
 import queryRoute from "./routes/query.js";
+
+// Cheap, DB-free endpoint for wake-up pings and uptime monitors.
+app.get(["/health", "/api/v1/health"], (req, res) => {
+  res.status(200).json({ status: "ok" });
+});
 
 app.use("/api/v1/files", fileRoute);
 app.use("/api/v1/auth", authRoute);
