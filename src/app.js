@@ -36,4 +36,35 @@ app.get(["/health", "/api/v1/health"], (_req, res) => {
 app.use("/api/v1/files", fileRoute);
 app.use("/api/v1/auth", authRoute);
 app.use("/api/v1/queries", queryRoute);
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    statusCode: 404,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// Every error ends here, so clients always get JSON (Express's default
+// handler returns an HTML page). `error` mirrors `message` because some
+// frontend calls read one and some the other.
+app.use((err, _req, res, _next) => {
+  let statusCode = err.statusCode || err.status || 500;
+  if (err.code === "LIMIT_FILE_SIZE") statusCode = 413;
+  else if (err.name === "MulterError") statusCode = 400;
+
+  if (statusCode >= 500) console.error("Unhandled error:", err);
+
+  const message =
+    statusCode >= 500 ? "Internal server error" : err.message || "Request failed";
+
+  res.status(statusCode).json({
+    success: false,
+    statusCode,
+    message,
+    error: message,
+    errors: err.errors || [],
+  });
+});
+
 export { app };

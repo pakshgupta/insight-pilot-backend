@@ -4,6 +4,10 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { END, StateGraph } from "@langchain/langgraph";
 import { ChatOpenAI } from "@langchain/openai";
 import { pool } from "../config/dbConfig.js";
+import SafeSqlExecutor from "./SafeSqlExecutor.js";
+
+// How many times a failing SQL query is sent back to the LLM to fix.
+const MAX_SQL_RETRIES = 1;
 
 class QueryProcessingGraph {
   constructor() {
@@ -12,6 +16,8 @@ class QueryProcessingGraph {
       temperature: 0,
       openAIApiKey: process.env.OPENAI_API_KEY,
     });
+
+    this.sqlExecutor = new SafeSqlExecutor();
 
     this.workflow = this.buildGraph();
 
@@ -59,13 +65,20 @@ class QueryProcessingGraph {
     graph.addNode("generateExplanation", this.generateExplanation.bind(this));
     graph.addNode("handleError", this.handleError.bind(this));
 
-    graph.addEdge("loadMetadata", "classifyIntent");
+    graph.addConditionalEdges("loadMetadata", this.routeOnError, {
+      next: "classifyIntent",
+      error: "handleError",
+    });
     graph.addEdge("classifyIntent", "validateIntent");
     graph.addConditionalEdges("validateIntent", this.shouldProceed.bind(this), {
       proceed: "generateQueryPlan",
       error: "handleError",
     });
-    graph.addEdge("generateQueryPlan", "executeSql");
+    // A failed plan (bad JSON, LLM error) has no SQL to run.
+    graph.addConditionalEdges("generateQueryPlan", this.routeOnError, {
+      next: "executeSql",
+      error: "handleError",
+    });
     graph.addConditionalEdges(
       "executeSql",
       this.handleExecutionResult.bind(this),
@@ -336,6 +349,14 @@ Return ONLY valid JSON (no markdown):
     });
 
     const { userQuery, datasetMetadata, intent } = state;
+    const previousFailure =
+      state.retryCount > 0 && state.queryPlan && state.executionResult?.error
+        ? `
+
+PREVIOUS ATTEMPT FAILED - write a corrected query.
+SQL: ${state.queryPlan.sql}
+Error: ${state.executionResult.error}`
+        : "";
 
     const columns = datasetMetadata.columns || [];
     const columnReference = columns
@@ -363,6 +384,7 @@ RULES:
 2. Table: ${datasetMetadata.table_name}
 3. Always add LIMIT 1000
 4. For dates: DATE_TRUNC('day', ${datasetMetadata.time_column || "date_col"})
+5. A single read-only SELECT statement on ${datasetMetadata.table_name} only
 
 Chart types:
 - TIME_SERIES → "line"
@@ -374,7 +396,7 @@ Return JSON (no markdown):
   "sql": "SELECT ...",
   "chartType": "line",
   "reasoning": "..."
-}`;
+}${previousFailure}`;
 
     try {
       const response = await this.llm.invoke([
@@ -388,13 +410,14 @@ Return JSON (no markdown):
         .replace(/```/g, "");
 
       const queryPlan = JSON.parse(content);
-
-      this.validateSQL(queryPlan.sql, datasetMetadata.table_name);
+      if (typeof queryPlan.sql !== "string" || !queryPlan.sql.trim()) {
+        throw new Error("Model did not return any SQL");
+      }
 
       console.log(`✅ SQL generated`);
 
       return this.trackNode(
-        { ...state, queryPlan, retryCount: 0 },
+        { ...state, queryPlan },
         "generateQueryPlan",
         "success",
         {
@@ -423,14 +446,17 @@ Return JSON (no markdown):
       sql: state.queryPlan.sql.substring(0, 100) + "...",
     });
 
-    const { queryPlan } = state;
+    const { queryPlan, datasetMetadata } = state;
     const startTime = Date.now();
 
     try {
-      const result = await pool.query({
-        text: queryPlan.sql,
-        rowMode: "array",
-      });
+      // Validation lives here (not in generateQueryPlan) so a rejected query
+      // gets the same one retry, with the reason, as a query that fails in SQL.
+      this.validateSQL(queryPlan.sql, datasetMetadata.table_name);
+      const result = await this.sqlExecutor.execute(
+        queryPlan.sql,
+        datasetMetadata.table_name,
+      );
 
       const executionTime = Date.now() - startTime;
 
@@ -459,6 +485,7 @@ Return JSON (no markdown):
       return this.trackNode(
         {
           ...state,
+          retryCount: (state.retryCount || 0) + 1,
           executionResult: {
             rows: [],
             rowCount: 0,
@@ -554,7 +581,11 @@ No markdown.`;
         ...state,
         finalResponse: {
           success: false,
-          error: state.error || "An error occurred",
+          error:
+            state.error ||
+            (state.executionResult?.error
+              ? `Query failed: ${state.executionResult.error}`
+              : "An error occurred"),
           suggestion: this.getSuggestion(state),
           executionFlow: state.executionFlow, // ✨ Include flow in error response
         },
@@ -568,6 +599,10 @@ No markdown.`;
   // ═════════════════════════════════════════════════════════════════════════
   // HELPERS
   // ═════════════════════════════════════════════════════════════════════════
+
+  routeOnError(state) {
+    return state.error ? "error" : "next";
+  }
 
   shouldProceed(state) {
     const decision = state.error ? "error" : "proceed";
@@ -588,7 +623,7 @@ No markdown.`;
     let decision;
     if (!state.executionResult.error) {
       decision = "success";
-    } else if (state.retryCount < 1) {
+    } else if (state.retryCount <= MAX_SQL_RETRIES) {
       decision = "retry";
     } else {
       decision = "error";
@@ -606,16 +641,8 @@ No markdown.`;
     return decision;
   }
 
+  // Cheap shape checks; SafeSqlExecutor does the actual safety enforcement.
   validateSQL(sql, tableName) {
-    const forbidden = [
-      /\bDROP\b/i,
-      /\bDELETE\b/i,
-      /\bINSERT\b/i,
-      /\bUPDATE\b/i,
-    ];
-    for (const pattern of forbidden) {
-      if (pattern.test(sql)) throw new Error("Forbidden SQL operation");
-    }
     if (!sql.includes(tableName))
       throw new Error("Query must reference dataset table");
     if (!sql.toUpperCase().includes("LIMIT"))

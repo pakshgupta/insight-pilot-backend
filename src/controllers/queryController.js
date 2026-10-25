@@ -3,7 +3,10 @@ import DatasetService from "../services/DatasetService.js";
 import QueryCache from "../services/QueryCache.js";
 import QueryProcessingGraph from "../services/QueryProcessingGraph.js";
 import SimpleQueryMatcher from "../services/SimpleQueryMatcher.js";
+import { isUuid } from "../middlewares/datasetOwner.js";
 import { ApiError } from "../utils/ApiError.js";
+
+const MAX_QUERY_LENGTH = 500;
 
 class QueryController {
   constructor() {
@@ -32,10 +35,16 @@ class QueryController {
         throw new ApiError(404, "User not found");
       }
       // Validate input
-      if (!query || !datasetId) {
+      if (!query || !datasetId || typeof query !== "string") {
         return res.status(400).json({
           success: false,
           error: "Both query and datasetId are required",
+        });
+      }
+      if (query.length > MAX_QUERY_LENGTH) {
+        return res.status(400).json({
+          success: false,
+          error: `Questions must be under ${MAX_QUERY_LENGTH} characters`,
         });
       }
 
@@ -114,7 +123,7 @@ class QueryController {
   async getQueryHistory(req, res) {
     try {
       const { datasetId } = req.params;
-      const { limit = 20 } = req.query;
+      const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
 
       const result = await pool.query(
         `SELECT *
@@ -162,12 +171,19 @@ LIMIT $2`,
       const { queryId } = req.params;
       const userId = req.user.user_id;
 
-      // Get original query
+      if (!isUuid(queryId)) {
+        return res.status(404).json({
+          success: false,
+          error: "Query not found",
+        });
+      }
+
+      // Get original query (only the caller's own history)
       const queryResult = await pool.query(
         `SELECT natural_language_query, dataset_id 
          FROM query_history 
-         WHERE id = $1`,
-        [queryId],
+         WHERE id = $1 AND user_id = $2`,
+        [queryId, userId],
       );
 
       if (queryResult.rows.length === 0) {
@@ -303,13 +319,34 @@ LIMIT $2`,
     try {
       const { queryId } = req.params;
       const { rating, feedback } = req.body;
+      const ratingValue = Number(rating);
 
-      await pool.query(
+      if (!Number.isInteger(ratingValue) || ratingValue < 1 || ratingValue > 5) {
+        return res.status(400).json({
+          success: false,
+          error: "Rating must be a whole number from 1 to 5",
+        });
+      }
+      if (!isUuid(queryId)) {
+        return res.status(404).json({
+          success: false,
+          error: "Query not found",
+        });
+      }
+
+      const result = await pool.query(
         `UPDATE query_history 
          SET user_rating = $1, user_feedback = $2
-         WHERE id = $3`,
-        [rating, feedback, queryId],
+         WHERE id = $3 AND user_id = $4`,
+        [ratingValue, feedback ?? null, queryId, req.user.user_id],
       );
+
+      if (result.rowCount === 0) {
+        return res.status(404).json({
+          success: false,
+          error: "Query not found",
+        });
+      }
 
       res.json({
         success: true,

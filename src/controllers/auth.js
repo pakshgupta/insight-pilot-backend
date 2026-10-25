@@ -1,7 +1,6 @@
 import bcrypt from "bcrypt";
 import { cookieOptions } from "../config/cookieConfig.js";
 import { pool } from "../config/dbConfig.js";
-import { User } from "../models/user.js";
 import { AuthService } from "../services/authService.js";
 import { ApiError } from "../utils/ApiError.js";
 import { ApiResponse } from "../utils/ApiResponse.js";
@@ -13,8 +12,13 @@ export const register = asyncHandler(async (req, res) => {
   if (!username || !email || !password) {
     throw new ApiError(400, "All fields are required");
   }
-  const existingUser = await User.findOne({ email });
-  if (existingUser) {
+  // Users live in Postgres; the old Mongo lookup here never found them and
+  // hung the request whenever Mongo was unreachable.
+  const existingUser = await pool.query(
+    `SELECT 1 FROM users WHERE email = $1`,
+    [email],
+  );
+  if (existingUser.rowCount > 0) {
     throw new ApiError(409, "User already exist! please login");
   }
 
@@ -101,14 +105,13 @@ export const login = asyncHandler(async (req, res) => {
     );
 });
 
+// No auth middleware: logging out must work even with an expired access
+// token. Revoking the refresh token is what actually ends the session.
 export const logout = asyncHandler(async (req, res) => {
-  const { user_id } = req.user;
-  if (!user_id) {
-    throw new ApiError(401, "Unauthorized");
+  const refreshToken = req.cookies.refreshToken;
+  if (refreshToken) {
+    await AuthService.revokeRefreshToken(refreshToken);
   }
-
-  // Optional: Invalidate refresh token in database
-  // await AuthService.revokeRefreshToken(user_id);
 
   res
     .clearCookie("accessToken", cookieOptions)

@@ -7,7 +7,7 @@ import uploadOnCloudinary from "../utils/cloudinary.js";
 import Papa from "papaparse";
 
 import fs from "fs/promises";
-import { pool } from "../config/dbConfig.js";
+import { aiDbRole, pool } from "../config/dbConfig.js";
 import InsightsAnalyser from "../services/InsightsAnalyser.js";
 import SchemaAnalyzer from "../services/SchemaAnalyser.js";
 
@@ -17,13 +17,14 @@ class DatasetController {
    * POST /api/datasets/upload
    */
   async uploadCSV(req, res) {
+    if (!req.file) {
+      return res.status(400).json({ error: "No file uploaded" });
+    }
+
     const client = await pool.connect();
+    let inTransaction = false;
 
     try {
-      if (!req.file) {
-        return res.status(400).json({ error: "No file uploaded" });
-      }
-
       const userId = req.user.user_id;
 
       if (!userId) {
@@ -52,6 +53,7 @@ class DatasetController {
       // Step 3: Store in Database (within transaction)
       console.log("Step 3: Storing dataset metadata...");
       await client.query("BEGIN");
+      inTransaction = true;
 
       const datasetId = await this.storeDatasetMetadata(
         client,
@@ -65,30 +67,16 @@ class DatasetController {
       await this.createDataTable(client, schemaMetadata);
       await this.insertDataInBatches(client, schemaMetadata, parseResult.data);
 
-      // Step 5: Generate Default Insights (async, don't wait)
+      await client.query("COMMIT");
+      inTransaction = false;
+
+      // Step 5: Generate Default Insights (async, don't wait). Started only
+      // after COMMIT: it runs on another connection, which can't see the new
+      // table until the transaction is committed.
       console.log("Step 5: Triggering insight generation...");
       this.generateDefaultInsights(datasetId, schemaMetadata).catch((err) => {
         console.error("Insight generation failed:", err);
       });
-
-      await client.query("COMMIT");
-
-      // Cleanup uploaded file
-      await fs.unlink(file.path).catch(() => {});
-      try {
-        const inferredTypes = {};
-        for (const [colName, meta] of Object.entries(schemaMetadata.columns)) {
-          inferredTypes[colName] = meta.type.toLowerCase();
-        }
-
-        const nullCounts = {};
-
-        for (const [colName, meta] of Object.entries(schemaMetadata.columns)) {
-          nullCounts[colName] = meta.nullCount ?? 0;
-        }
-      } catch (error) {
-        console.error("something went wrong", error);
-      }
 
       // Return response
       res.status(201).json({
@@ -105,7 +93,7 @@ class DatasetController {
         message: "Dataset uploaded successfully. Insights are being generated.",
       });
     } catch (error) {
-      await client.query("ROLLBACK");
+      if (inTransaction) await client.query("ROLLBACK").catch(() => {});
       console.error("Upload error:", error);
 
       res.status(500).json({
@@ -114,6 +102,7 @@ class DatasetController {
       });
     } finally {
       client.release();
+      await fs.unlink(req.file.path).catch(() => {});
     }
   }
 
@@ -254,6 +243,13 @@ class DatasetController {
     for (const indexSQL of schemaMetadata.sqlSchema.indexes) {
       await client.query(indexSQL);
     }
+
+    // The low-privilege AI role can read only the data tables it is granted.
+    if (aiDbRole) {
+      await client.query(
+        `GRANT SELECT ON ${tableName} TO "${aiDbRole.replace(/"/g, '""')}"`,
+      );
+    }
   }
 
   /**
@@ -262,7 +258,11 @@ class DatasetController {
   async insertDataInBatches(client, schemaMetadata, data) {
     const { tableName, columns } = schemaMetadata;
     const columnNames = Object.values(columns).map((c) => c.sqlName);
-    const batchSize = 1000;
+    // Postgres allows at most 65,535 bind parameters per statement.
+    const batchSize = Math.max(
+      1,
+      Math.min(1000, Math.floor(65535 / columnNames.length)),
+    );
 
     for (let i = 0; i < data.length; i += batchSize) {
       const batch = data.slice(i, i + batchSize);
@@ -629,7 +629,11 @@ class DatasetController {
     const baseName = filename
       .replace(/\.csv$/i, "")
       .replace(/[^a-zA-Z0-9]+/g, "_")
-      .toLowerCase();
+      .toLowerCase()
+      .replace(/^_+|_+$/g, "")
+      // Postgres silently truncates identifiers past 63 chars, which would
+      // leave table_name pointing at a table that doesn't exist.
+      .slice(0, 40);
 
     const timestamp = Date.now();
     return `data_${baseName}_${timestamp}`;
@@ -668,26 +672,8 @@ class DatasetController {
    */
   async getInsights(req, res) {
     try {
-      const { id: datasetId } = req.params;
-
-      if (!datasetId) {
-        return res.status(400).json({
-          success: false,
-          error: "datasetId is required",
-        });
-      }
-
-      const datasetCheck = await pool.query(
-        `SELECT id FROM datasets WHERE id = $1`,
-        [datasetId],
-      );
-
-      if (datasetCheck.rowCount === 0) {
-        return res.status(404).json({
-          success: false,
-          error: "Dataset not found",
-        });
-      }
+      // requireDatasetOwner has already checked the dataset belongs to the user
+      const datasetId = req.dataset.id;
 
       const result = await pool.query(
         `SELECT * FROM insights 
@@ -736,60 +722,32 @@ class DatasetController {
     // list, not a server error.
     const files = result.rows ?? [];
     return res
-      .status(201)
-      .json(new ApiResponse(201, files, "All files fetched successfully"));
+      .status(200)
+      .json(new ApiResponse(200, files, "All files fetched successfully"));
   }
 
   async csvPreview(req, res) {
-    const datasetId = req.params.id;
+    // requireDatasetOwner has already checked the dataset belongs to the user
+    const tableName = req.dataset.table_name;
 
-    if (!datasetId) {
-      throw new ApiError(400, "datasetId is required");
-    }
+    const dataResult = await pool.query(`SELECT * FROM ${tableName} LIMIT 20`);
 
-    const client = await pool.connect();
+    const rows = dataResult.rows;
 
-    if (!client) {
-      throw new ApiError(500, "Connection error");
-    }
-
-    try {
-      const metaResult = await client.query(
-        `SELECT table_name FROM datasets WHERE id = $1`,
-        [datasetId],
-      );
-
-      if (metaResult.rowCount === 0) {
-        throw new ApiError(404, "Dataset not found");
-      }
-
-      const tableName = metaResult.rows[0].table_name;
-
-      const dataResult = await client.query(
-        `SELECT * FROM ${tableName} LIMIT 20`,
-      );
-
-      const rows = dataResult.rows;
-
-      if (!rows || rows.length === 0) {
-        return res
-          .status(200)
-          .json(
-            new ApiResponse(200, { columns: [], rows: [] }, "No data found"),
-          );
-      }
-
-      const data = {
-        columns: Object.keys(rows[0]),
-        rows,
-      };
-
+    if (!rows || rows.length === 0) {
       return res
         .status(200)
-        .json(new ApiResponse(200, data, "Data fetched successfully"));
-    } finally {
-      client.release();
+        .json(new ApiResponse(200, { columns: [], rows: [] }, "No data found"));
     }
+
+    const data = {
+      columns: Object.keys(rows[0]),
+      rows,
+    };
+
+    return res
+      .status(200)
+      .json(new ApiResponse(200, data, "Data fetched successfully"));
   }
 }
 

@@ -5,6 +5,26 @@
 
 import _ from "lodash";
 
+// PostgreSQL keywords that can't be used as an unquoted column name, plus the
+// write keywords SafeSqlExecutor rejects (so a column called "update" doesn't
+// make every AI query on it fail).
+const RESERVED_WORDS = new Set(
+  `all analyse analyze and any array as asc asymmetric authorization binary both
+  case cast check collate collation column concurrently constraint create cross
+  current_catalog current_date current_role current_schema current_time
+  current_timestamp current_user default deferrable desc distinct do else end
+  except false fetch for foreign freeze from full grant group having ilike in
+  initially inner intersect into is isnull join lateral leading left like limit
+  localtime localtimestamp natural not notnull null offset on only or order outer
+  overlaps placing primary references returning right select session_user similar
+  some symmetric system_user table tablesample then to trailing true union unique
+  user using variadic verbose when where window with
+  insert update delete merge drop alter truncate copy call execute prepare
+  deallocate lock vacuum reindex cluster refresh listen notify set reset`.split(
+    /\s+/,
+  ),
+);
+
 class SchemaAnalyzer {
   constructor() {
     this.datePatterns = [
@@ -94,8 +114,10 @@ class SchemaAnalyzer {
     const firstRow = data[0];
     const columnNames = Object.keys(firstRow);
     const analyzed = {};
+    const usedSqlNames = new Set();
 
     for (const colName of columnNames) {
+      const sqlName = this.toSqlIdentifier(colName, usedSqlNames);
       const values = data
         .map((row) => row[colName])
         .filter((v) => v !== null && v !== undefined && v !== "");
@@ -104,7 +126,7 @@ class SchemaAnalyzer {
       if (nonNullCount === 0) {
         analyzed[colName] = {
           originalName: colName,
-          sqlName: this.toSnakeCase(colName),
+          sqlName,
           type: "UNKNOWN",
           sqlType: "TEXT",
           nullable: true,
@@ -120,7 +142,7 @@ class SchemaAnalyzer {
 
       const baseMetadata = {
         originalName: colName,
-        sqlName: this.toSnakeCase(colName),
+        sqlName,
         type: columnType,
         sqlType,
         semanticRole,
@@ -517,11 +539,27 @@ Guidelines:
   }
 
   toSnakeCase(str) {
-    return str
-      .replace(/([A-Z])/g, "_$1")
+    return String(str)
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_|_$/g, "");
+  }
+
+  /**
+   * Column names go into SQL unquoted, so they must be valid, non-reserved
+   * and unique within the table ("Order", "2023 Sales" and a duplicated
+   * header would all break CREATE TABLE otherwise).
+   */
+  toSqlIdentifier(str, usedNames) {
+    let name = this.toSnakeCase(str).slice(0, 50) || "unnamed_column";
+    if (/^[0-9]/.test(name)) name = `c_${name}`;
+    if (RESERVED_WORDS.has(name)) name = `${name}_col`;
+
+    let unique = name;
+    for (let i = 2; usedNames.has(unique); i++) unique = `${name}_${i}`;
+    usedNames.add(unique);
+    return unique;
   }
 
   detectPrimaryMetric(columns) {
@@ -626,14 +664,14 @@ Guidelines:
     const timeCol = this.detectTimeColumn(columns);
     if (timeCol) {
       indexes.push(
-        `CREATE INDEX idx_${tableName}_${columns[timeCol].sqlName} ON ${tableName}(${columns[timeCol].sqlName});`
+        `CREATE INDEX ON ${tableName}(${columns[timeCol].sqlName});`
       );
     }
 
     const categories = this.detectDimensions(columns);
     categories.slice(0, 2).forEach((col) => {
       indexes.push(
-        `CREATE INDEX idx_${tableName}_${columns[col].sqlName} ON ${tableName}(${columns[col].sqlName});`
+        `CREATE INDEX ON ${tableName}(${columns[col].sqlName});`
       );
     });
 
