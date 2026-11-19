@@ -2,6 +2,7 @@ import { pool } from "../config/dbConfig.js";
 import DatasetService from "../services/DatasetService.js";
 import QueryCache from "../services/QueryCache.js";
 import QueryProcessingGraph from "../services/QueryProcessingGraph.js";
+import { generateSuggestions } from "../services/QuerySuggestions.js";
 import SimpleQueryMatcher from "../services/SimpleQueryMatcher.js";
 import { isUuid } from "../middlewares/datasetOwner.js";
 import { ApiError } from "../utils/ApiError.js";
@@ -235,7 +236,7 @@ LIMIT $2`,
       }
 
       const metadata = metadataResult.rows[0];
-      const suggestions = this.generateSuggestions(metadata);
+      const suggestions = generateSuggestions(metadata);
 
       res.json({
         success: true,
@@ -249,61 +250,6 @@ LIMIT $2`,
         error: "Failed to generate suggestions",
       });
     }
-  }
-
-  /**
-   * Generate smart query suggestions based on dataset
-   */
-  generateSuggestions(metadata) {
-    const suggestions = [];
-    const primaryMetric = metadata.primary_metric;
-    const timeColumn = metadata.time_column;
-
-    const columns = metadata.columns || [];
-    const dimensions = columns
-      .filter(
-        (c) => c.dataType === "CATEGORY" && c.statistics?.uniqueCount < 100,
-      )
-      .map((c) => c.originalName);
-
-    // Time-based suggestions
-    if (timeColumn && primaryMetric) {
-      suggestions.push({
-        category: "Trends",
-        queries: [
-          `Show ${primaryMetric} trend for last 7 days`,
-          `Compare ${primaryMetric} this month vs last month`,
-          `Show daily ${primaryMetric} for this year`,
-        ],
-      });
-    }
-
-    // Dimension-based suggestions
-    if (dimensions.length > 0 && primaryMetric) {
-      const topDimension = dimensions[0];
-      suggestions.push({
-        category: "Breakdowns",
-        queries: [
-          `Top 10 ${topDimension} by ${primaryMetric}`,
-          `${primaryMetric} breakdown by ${topDimension}`,
-          `Which ${topDimension} has highest ${primaryMetric}?`,
-        ],
-      });
-    }
-
-    // Aggregation suggestions
-    if (primaryMetric) {
-      suggestions.push({
-        category: "Summary",
-        queries: [
-          `What is the total ${primaryMetric}?`,
-          `What is the average ${primaryMetric}?`,
-          `Show ${primaryMetric} summary statistics`,
-        ],
-      });
-    }
-
-    return suggestions;
   }
 
   /**

@@ -4,6 +4,7 @@ import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { END, StateGraph } from "@langchain/langgraph";
 import { ChatOpenAI } from "@langchain/openai";
 import { pool } from "../config/dbConfig.js";
+import { formatDay, getDateRange } from "../utils/dateRange.js";
 import SafeSqlExecutor from "./SafeSqlExecutor.js";
 
 // How many times a failing SQL query is sent back to the LLM to fix.
@@ -358,6 +359,17 @@ SQL: ${state.queryPlan.sql}
 Error: ${state.executionResult.error}`
         : "";
 
+    // Uploaded data is usually historical: anchor "last 7 days" etc. to the
+    // newest date in the data, or the query filters everything out.
+    const range = getDateRange(datasetMetadata);
+    const dateContext = range
+      ? `
+Data covers ${range.min} to ${range.max} (column ${range.column}).
+Interpret relative time ranges ("last 7 days", "this month", "last year") relative
+to DATE '${range.max}', the latest date in the data. Never use CURRENT_DATE or NOW().
+`
+      : "";
+
     const columns = datasetMetadata.columns || [];
     const columnReference = columns
       .map(
@@ -375,7 +387,7 @@ ${columnReference}
 
 Primary Metric: ${datasetMetadata.primary_metric}
 Time Column: ${datasetMetadata.time_column}
-
+${dateContext}
 User Intent: ${intent.type}
 Parameters: ${JSON.stringify(intent.parameters)}
 
@@ -510,14 +522,15 @@ Return JSON (no markdown):
     const { userQuery, executionResult } = state;
 
     if (!executionResult.rows || executionResult.rows.length === 0) {
+      const range = getDateRange(state.datasetMetadata);
+      const noData = range
+        ? `No data found matching your query. This dataset covers ${formatDay(range.minDate)} to ${formatDay(range.maxDate)}, so try a period inside that range.`
+        : "No data found matching your query.";
       return this.trackNode(
         {
           ...state,
-          explanation: "No data found matching your query.",
-          finalResponse: this.buildFinalResponse(
-            state,
-            "No data found matching your query.",
-          ),
+          explanation: noData,
+          finalResponse: this.buildFinalResponse(state, noData),
         },
         "generateExplanation",
         "success",

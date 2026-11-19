@@ -704,17 +704,21 @@ class DatasetController {
     }
     const result = await pool.query(
       `SELECT 
-      id,
-      user_id,
-      name,
-      original_filename,
-      row_count,
-      file_size_bytes,
-      created_at
-   FROM datasets
-   WHERE source_type = 'csv_upload'
-     AND user_id = $1
-   ORDER BY created_at DESC`,
+      d.id,
+      d.user_id,
+      d.name,
+      d.original_filename,
+      d.row_count,
+      d.file_size_bytes,
+      d.created_at,
+      d.status,
+      d.dataset_type,
+      d.last_queried_at,
+      (SELECT COUNT(*)::int FROM dataset_columns dc WHERE dc.dataset_id = d.id) AS column_count
+   FROM datasets d
+   WHERE d.source_type = 'csv_upload'
+     AND d.user_id = $1
+   ORDER BY d.created_at DESC`,
       [userId],
     );
 

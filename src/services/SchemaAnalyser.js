@@ -567,7 +567,17 @@ Guidelines:
       ([, meta]) => meta.type === "NUMBER" && meta.semanticRole === "revenue"
     );
 
-    if (numericCols.length > 0) return numericCols[0][0];
+    // "price" / "cost" also count as revenue, but a per-unit value is a poor
+    // headline metric (summing unit prices means nothing), so prefer real
+    // totals like revenue / sales / amount, then the largest sum.
+    if (numericCols.length > 0) {
+      const [best] = [...numericCols].sort(
+        ([nameA, metaA], [nameB, metaB]) =>
+          this.metricNameScore(nameB) - this.metricNameScore(nameA) ||
+          (metaB.sum || 0) - (metaA.sum || 0)
+      );
+      return best[0];
+    }
 
     const allNumeric = Object.entries(columns).filter(
       ([, meta]) => meta.type === "NUMBER"
@@ -576,6 +586,15 @@ Guidelines:
     return allNumeric.length > 0
       ? _.maxBy(allNumeric, ([, meta]) => meta.sum || 0)?.[0]
       : null;
+  }
+
+  metricNameScore(name) {
+    const lower = name.toLowerCase();
+    let score = 0;
+    if (/revenue|sales|total|amount|income/.test(lower)) score += 2;
+    if (/unit|per_|_per|rate|avg|average|pct|percent|discount|\bid\b|_id$/.test(lower))
+      score -= 2;
+    return score;
   }
 
   detectTimeColumn(columns) {

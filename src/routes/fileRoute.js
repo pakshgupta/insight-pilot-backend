@@ -1,11 +1,18 @@
 import { Router } from "express";
+import {
+  deleteDataset,
+  exportCsv,
+  getFindings,
+  getProfile,
+  getRows,
+  renameDataset,
+} from "../controllers/datasetExplorer.js";
 import datasetController, { uploadFile } from "../controllers/uploadFile.js";
 import { authMiddleware } from "../middlewares/auth.js";
 import { requireDatasetOwner } from "../middlewares/datasetOwner.js";
 import { upload } from "../middlewares/multer.js";
 const router = Router();
-// Configure multer to save files to 'uploads/' directory
-// Route to upload a file
+
 router.use(authMiddleware);
 
 router.post(
@@ -25,4 +32,13 @@ router.get(
   requireDatasetOwner,
   datasetController.getInsights.bind(datasetController),
 );
+
+// Explorer: findings, column profile, paged rows, export, manage
+router.get("/datasets/:id/findings", requireDatasetOwner, getFindings);
+router.get("/datasets/:id/profile", requireDatasetOwner, getProfile);
+router.get("/datasets/:id/rows", requireDatasetOwner, getRows);
+router.get("/datasets/:id/export", requireDatasetOwner, exportCsv);
+router.patch("/datasets/:id", requireDatasetOwner, renameDataset);
+router.delete("/datasets/:id", requireDatasetOwner, deleteDataset);
+
 export default router;
